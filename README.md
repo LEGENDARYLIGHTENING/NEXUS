@@ -99,3 +99,4 @@ Run for **8–12 weeks minimum** before considering real capital. Track:
 ## ⚠️ Disclaimer
 
 This is a **paper trading observatory** for strategy testing only. Not financial advice. No real money is involved. Past performance in paper trading does not guarantee future results with real capital.
+# nexus-observatory
