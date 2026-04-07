@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: nexus-observatory
+    runtime: node
+    buildCommand: npm install
+    startCommand: node server.js
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 3000
+    disk:
+      name: nexus-data
+      mountPath: /opt/render/project/src
+      sizeGB: 1

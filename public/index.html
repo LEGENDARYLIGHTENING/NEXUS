@@ -1,0 +1,486 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>◈ NEXUS Observatory</title>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.9/babel.min.js"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    :root {
+      --bg: #06080d; --surface: #0d1117; --surface2: #161b22;
+      --border: #1e293b; --text1: #e2e8f0; --text2: #6b7280;
+      --accent: #3b82f6; --green: #22c55e; --red: #ef4444;
+      --yellow: #f59e0b; --purple: #a855f7;
+      --font-mono: 'JetBrains Mono', monospace;
+      --font-sans: 'Space Grotesk', sans-serif;
+    }
+    body { background: var(--bg); color: var(--text1); font-family: var(--font-mono); font-size: 13px; }
+    ::-webkit-scrollbar { width: 6px; }
+    ::-webkit-scrollbar-track { background: var(--bg); }
+    ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+    @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
+    @keyframes slideIn { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: translateY(0); } }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel">
+    const { useState, useEffect, useCallback, useRef } = React;
+
+    const API = '';  // Same origin
+
+    async function api(path, opts = {}) {
+      const res = await fetch(`${API}${path}`, {
+        headers: { 'Content-Type': 'application/json' },
+        ...opts,
+        body: opts.body ? JSON.stringify(opts.body) : undefined,
+      });
+      return res.json();
+    }
+
+    // ─── STYLES ───
+    const S = {
+      header: { display:'flex', alignItems:'center', justifyContent:'space-between', padding:'14px 24px', borderBottom:'1px solid var(--border)', background:'var(--surface)' },
+      logo: { fontFamily:'var(--font-sans)', fontSize:18, fontWeight:700, letterSpacing:2, color:'var(--accent)' },
+      badge: (c) => ({ display:'inline-block', padding:'2px 8px', borderRadius:4, fontSize:10, fontWeight:700, background:`${c}18`, color:c, letterSpacing:1 }),
+      tabs: { display:'flex', borderBottom:'1px solid var(--border)', background:'var(--surface)' },
+      tab: (a) => ({ padding:'10px 22px', cursor:'pointer', fontSize:11, fontWeight:600, letterSpacing:1.2, textTransform:'uppercase', color:a?'var(--accent)':'var(--text2)', borderBottom:a?'2px solid var(--accent)':'2px solid transparent', background:'none', border:'none', fontFamily:'var(--font-mono)' }),
+      grid: (cols='1fr 1fr 1fr') => ({ display:'grid', gridTemplateColumns:cols, gap:1, background:'var(--border)' }),
+      card: { background:'var(--surface)', padding:16 },
+      cardTitle: { fontSize:10, fontWeight:700, letterSpacing:2, textTransform:'uppercase', color:'var(--text2)', marginBottom:10 },
+      stat: { fontSize:24, fontWeight:700, fontFamily:'var(--font-sans)' },
+      statSm: { fontSize:15, fontWeight:600 },
+      label: { fontSize:10, color:'var(--text2)', letterSpacing:0.5 },
+      row: { display:'flex', alignItems:'center', gap:8 },
+      col: { display:'flex', flexDirection:'column', gap:6 },
+      btn: (c='var(--accent)') => ({ background:c, color:'#fff', border:'none', padding:'8px 18px', borderRadius:4, fontSize:11, fontWeight:700, cursor:'pointer', fontFamily:'var(--font-mono)', letterSpacing:1 }),
+      table: { width:'100%', borderCollapse:'collapse', fontSize:11 },
+      th: { padding:'8px 10px', textAlign:'left', color:'var(--text2)', fontSize:10, fontWeight:700, letterSpacing:1.2, borderBottom:'1px solid var(--border)', textTransform:'uppercase' },
+      td: { padding:'8px 10px', borderBottom:'1px solid #1e293b15' },
+      log: (t) => {
+        const c = t==='error'?'var(--red)':t==='success'?'var(--green)':t==='warn'?'var(--yellow)':'var(--text2)';
+        return { padding:'4px 10px', fontSize:11, color:c, borderLeft:`2px solid ${c}`, animation:'slideIn 0.2s ease', marginBottom:1 };
+      },
+    };
+
+    function ProgressBar({ pct, color }) {
+      return (
+        <div style={{ height:4, borderRadius:2, background:'#ffffff08', position:'relative', overflow:'hidden' }}>
+          <div style={{ position:'absolute', left:0, top:0, bottom:0, width:`${Math.min(pct||0,100)}%`, background:color, borderRadius:2, transition:'width 0.5s' }} />
+        </div>
+      );
+    }
+
+    function MiniChart({ data, width=160, height=40 }) {
+      if (!data || data.length < 2) return null;
+      const prices = data.slice(-40).map(c => c[4]);
+      const min = Math.min(...prices); const max = Math.max(...prices);
+      const range = max - min || 1;
+      const pts = prices.map((p,i) => `${(i/(prices.length-1))*width},${height-((p-min)/range)*height}`).join(' ');
+      const up = prices[prices.length-1] >= prices[0];
+      const c = up ? '#22c55e' : '#ef4444';
+      return (
+        <svg width={width} height={height} style={{ display:'block' }}>
+          <defs><linearGradient id={`mc-${Math.random()}`} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor={c} stopOpacity="0.25" /><stop offset="100%" stopColor={c} stopOpacity="0" />
+          </linearGradient></defs>
+          <polyline points={pts} fill="none" stroke={c} strokeWidth="1.5" />
+        </svg>
+      );
+    }
+
+    function EquityCurve({ data }) {
+      if (!data || data.length < 2) return <div style={{color:'var(--text2)',fontSize:11}}>No equity data yet</div>;
+      const w=600,h=100;
+      const vals = data.map(d=>d.equity);
+      const min=Math.min(...vals)*0.998; const max=Math.max(...vals)*1.002; const range=max-min||1;
+      const pts = vals.map((v,i)=>`${(i/(vals.length-1))*w},${h-((v-min)/range)*h}`).join(' ');
+      const up = vals[vals.length-1]>=vals[0];
+      const c = up?'#22c55e':'#ef4444';
+      return (
+        <svg viewBox={`0 0 ${w} ${h}`} style={{display:'block',width:'100%'}}>
+          <defs><linearGradient id="eqg" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor={c} stopOpacity="0.15"/><stop offset="100%" stopColor="transparent"/>
+          </linearGradient></defs>
+          <polygon points={`0,${h} ${pts} ${w},${h}`} fill="url(#eqg)"/>
+          <polyline points={pts} fill="none" stroke={c} strokeWidth="2"/>
+        </svg>
+      );
+    }
+
+    // ─── MAIN APP ───
+    function App() {
+      const [data, setData] = useState(null);
+      const [equity, setEquity] = useState([]);
+      const [trades, setTrades] = useState([]);
+      const [signals, setSignals] = useState([]);
+      const [candles, setCandles] = useState({});
+      const [tab, setTab] = useState('dashboard');
+      const [loading, setLoading] = useState(true);
+      const pollRef = useRef(null);
+
+      const refresh = useCallback(async () => {
+        try {
+          const [dash, eq, tr, sig] = await Promise.all([
+            api('/api/dashboard'),
+            api('/api/equity?limit=300'),
+            api('/api/trades?limit=100'),
+            api('/api/signals?limit=50'),
+          ]);
+          setData(dash);
+          setEquity(eq);
+          setTrades(tr);
+          setSignals(sig);
+          setLoading(false);
+        } catch(e) { console.error(e); }
+      }, []);
+
+      const fetchCandles = useCallback(async () => {
+        const coins = ['BTC','ETH','SOL','RNDR','FET','TAO','AVAX','AAVE'];
+        const results = {};
+        for (const c of coins) {
+          try { results[c] = await api(`/api/candles/${c}`); } catch(e) {}
+        }
+        setCandles(results);
+      }, []);
+
+      useEffect(() => {
+        refresh();
+        fetchCandles();
+        pollRef.current = setInterval(refresh, 5000);
+        const candleInt = setInterval(fetchCandles, 30000);
+        return () => { clearInterval(pollRef.current); clearInterval(candleInt); };
+      }, [refresh, fetchCandles]);
+
+      if (loading || !data) {
+        return (
+          <div style={{display:'flex',alignItems:'center',justifyContent:'center',height:'100vh',flexDirection:'column',gap:12}}>
+            <div style={{...S.logo, fontSize:28}}>◈ NEXUS</div>
+            <div style={{color:'var(--text2)',fontSize:12,animation:'pulse 1.5s infinite'}}>Connecting to observatory...</div>
+          </div>
+        );
+      }
+
+      const { botRunning, livePrices, logs: apiLogs, coins } = data;
+      const REGIME_LABELS = { 0:'RISK-OFF', 1:'NEUTRAL', 2:'RISK-ON' };
+      const REGIME_COLORS = { 0:'var(--red)', 1:'var(--yellow)', 2:'var(--green)' };
+
+      return (
+        <div>
+          {/* HEADER */}
+          <div style={S.header}>
+            <div style={S.row}>
+              <span style={S.logo}>◈ NEXUS</span>
+              <span style={{fontSize:10,color:'var(--text2)',marginLeft:10}}>OBSERVATORY · LIVE DATA · PAPER TRADE</span>
+            </div>
+            <div style={S.row}>
+              <span style={S.badge(REGIME_COLORS[data.regime])}>{REGIME_LABELS[data.regime]}</span>
+              {data.currentDD > 0.1 && <span style={S.badge('var(--red)')}>DD BRAKE</span>}
+              <button
+                style={S.btn(botRunning ? 'var(--red)' : 'var(--green)')}
+                onClick={async () => {
+                  await api(`/api/bot/${botRunning ? 'stop' : 'start'}`, { method: 'POST' });
+                  refresh();
+                }}
+              >
+                {botRunning ? '■ STOP' : '▶ START'} BOT
+              </button>
+            </div>
+          </div>
+
+          {/* TABS */}
+          <div style={S.tabs}>
+            {['dashboard','risk','positions','signals','journal','config'].map(t => (
+              <button key={t} style={S.tab(tab===t)} onClick={()=>setTab(t)}>{t}</button>
+            ))}
+          </div>
+
+          {/* ═══ DASHBOARD ═══ */}
+          {tab === 'dashboard' && (
+            <div>
+              <div style={S.grid()}>
+                <div style={S.card}>
+                  <div style={S.cardTitle}>Equity</div>
+                  <div style={{...S.stat, color:data.equity>=100000?'var(--green)':'var(--red)'}}>
+                    ${data.equity?.toLocaleString('en-US',{maximumFractionDigits:0})}
+                  </div>
+                  <div style={{fontSize:11,color:'var(--text2)',marginTop:4}}>Peak: ${data.peakEquity?.toLocaleString()}</div>
+                </div>
+                <div style={S.card}>
+                  <div style={S.cardTitle}>Drawdown</div>
+                  <div style={{...S.stat, color:data.currentDD>0.1?'var(--red)':'var(--green)'}}>
+                    {(data.currentDD*100).toFixed(2)}%
+                  </div>
+                  <ProgressBar pct={data.currentDD/0.25*100} color={data.currentDD>0.15?'var(--red)':'var(--yellow)'} />
+                </div>
+                <div style={S.card}>
+                  <div style={S.cardTitle}>Open Risk</div>
+                  <div style={S.statSm}>${data.openRisk?.toFixed(0)} <span style={{color:'var(--text2)',fontSize:11}}>/ ${(0.06*data.equity).toFixed(0)}</span></div>
+                  <ProgressBar pct={(data.openRisk/(0.06*data.equity))*100} color="var(--accent)" />
+                  <div style={{fontSize:10,color:'var(--text2)',marginTop:4}}>{data.openPositions} positions open</div>
+                </div>
+              </div>
+
+              <div style={S.grid('2fr 1fr')}>
+                <div style={S.card}>
+                  <div style={S.cardTitle}>Equity Curve</div>
+                  <EquityCurve data={equity} />
+                </div>
+                <div style={S.card}>
+                  <div style={S.cardTitle}>Performance</div>
+                  <div style={S.col}>
+                    {[
+                      ['Win Rate', `${data.winRate?.toFixed(1)}%`, data.winRate>50?'var(--green)':'var(--red)'],
+                      ['Avg R', `${data.avgR?.toFixed(2)}R`, data.avgR>0?'var(--green)':'var(--red)'],
+                      ['Total PnL', `$${data.totalPnl?.toFixed(0)}`, data.totalPnl>0?'var(--green)':'var(--red)'],
+                      ['Trades', data.totalTrades, 'var(--text1)'],
+                      ['Max Consec Loss', data.maxConsecLoss, data.maxConsecLoss>5?'var(--red)':'var(--text1)'],
+                      ['Sharpe (ann)', data.sharpe?.toFixed(2), 'var(--text1)'],
+                      ['Sortino', data.sortino?.toFixed(2), 'var(--text1)'],
+                    ].map(([l,v,c]) => (
+                      <div key={l} style={{...S.row, justifyContent:'space-between'}}>
+                        <span style={S.label}>{l}</span><span style={{color:c,fontWeight:600}}>{v}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div style={S.grid('1fr 1fr')}>
+                <div style={S.card}>
+                  <div style={S.cardTitle}>Markets (Live Binance)</div>
+                  <table style={S.table}>
+                    <thead><tr><th style={S.th}>Coin</th><th style={S.th}>Group</th><th style={S.th}>Price</th><th style={S.th}>Chart</th></tr></thead>
+                    <tbody>
+                      {coins?.map(c => (
+                        <tr key={c.id}>
+                          <td style={S.td}><span style={{fontWeight:700}}>{c.id}</span></td>
+                          <td style={S.td}><span style={S.badge('var(--accent)')}>{c.group}</span></td>
+                          <td style={{...S.td, fontWeight:600}}>${c.price?.toFixed(c.price>100?0:2)}</td>
+                          <td style={S.td}><MiniChart data={candles[c.id]} width={90} height={24} /></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <div style={S.card}>
+                  <div style={S.cardTitle}>Live Log</div>
+                  <div style={{maxHeight:300,overflow:'auto'}}>
+                    {(!apiLogs || apiLogs.length===0) && <div style={{color:'var(--text2)',fontSize:11}}>Start the bot to see activity...</div>}
+                    {apiLogs?.map((l,i) => (
+                      <div key={i} style={S.log(l.type)}>
+                        <span style={{color:'var(--text2)',marginRight:8,fontSize:10}}>{new Date(l.ts).toLocaleTimeString()}</span>
+                        {l.msg}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ═══ RISK ═══ */}
+          {tab === 'risk' && (
+            <div>
+              <div style={S.grid('1fr 1fr 1fr 1fr')}>
+                {[
+                  ['VaR (95%)', `${(data.var95*100).toFixed(2)}%`, 'Worst 5% daily loss', 'var(--red)'],
+                  ['CVaR / ES (95%)', `${(data.cvar95*100).toFixed(2)}%`, 'Avg loss beyond VaR', 'var(--red)'],
+                  ['Calmar', data.calmar?.toFixed(2), 'Return / Max DD', 'var(--accent)'],
+                  ['Consec Losses', data.consecutiveLosses, `Deleverage at 6`, data.consecutiveLosses>=6?'var(--red)':'var(--green)'],
+                ].map(([t,v,l,c]) => (
+                  <div key={t} style={S.card}>
+                    <div style={S.cardTitle}>{t}</div>
+                    <div style={{...S.statSm, color:c}}>{v}</div>
+                    <div style={S.label}>{l}</div>
+                  </div>
+                ))}
+              </div>
+              <div style={S.grid('1fr 1fr')}>
+                <div style={S.card}>
+                  <div style={S.cardTitle}>Regime Control</div>
+                  <div style={{...S.row, gap:8}}>
+                    {[0,1,2].map(r => (
+                      <button key={r} style={{
+                        ...S.btn(REGIME_COLORS[r]),
+                        opacity: data.regime===r?1:0.3, flex:1, fontSize:10,
+                      }} onClick={async () => {
+                        await api(`/api/regime/${r}`, { method:'POST' });
+                        refresh();
+                      }}>
+                        {REGIME_LABELS[r]}<br/><span style={{fontSize:9,opacity:0.7}}>×{[0.15,0.6,1.0][r]}</span>
+                      </button>
+                    ))}
+                  </div>
+                  <div style={{marginTop:16, padding:'10px 14px', background:data.currentDD>0.1?'#ef444415':'#22c55e15', borderRadius:4}}>
+                    <div style={{fontSize:11,fontWeight:700,color:data.currentDD>0.1?'var(--red)':'var(--green)'}}>
+                      {data.currentDD>=0.2?'⛔ KILL SWITCH — Trading halted':data.currentDD>=0.1?'⚠️ DD BRAKE — Sizes halved':'✅ Normal operation'}
+                    </div>
+                  </div>
+                </div>
+                <div style={S.card}>
+                  <div style={S.cardTitle}>Risk Pipeline</div>
+                  <div style={{fontSize:11,color:'var(--text2)',lineHeight:2}}>
+                    <div style={{padding:'6px 10px',background:'#3b82f610',borderRadius:4,borderLeft:'3px solid var(--accent)',marginBottom:8,color:'var(--text1)',fontWeight:600}}>
+                      Signal → Kelly → Caps → Group → Tail/DD → Regime → Execute
+                    </div>
+                    <div>① Fractional Kelly ({(data.kellyFraction||0.25)*100}%) on risk sub-account</div>
+                    <div>② Per-trade cap: {(data.perTradeRiskMax||0.02)*100}% of equity</div>
+                    <div>③ Portfolio cap: {(data.portRiskMax||0.06)*100}% total open risk</div>
+                    <div>④ Group caps: Majors/L1/AI/DeFi isolated</div>
+                    <div>⑤ DD brake at 10%, kill at 20%</div>
+                    <div>⑥ Regime scalar: ×{[0.15,0.6,1.0][data.regime]}</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ═══ POSITIONS ═══ */}
+          {tab === 'positions' && (
+            <div style={S.card}>
+              <div style={S.cardTitle}>Open Positions</div>
+              {(!data.openPositions || data.openPositions === 0) ? (
+                <div style={{color:'var(--text2)',padding:30,textAlign:'center'}}>No open positions</div>
+              ) : (
+                <table style={S.table}>
+                  <thead><tr>{['Coin','Dir','Entry','Stop','Target','Qty','Risk $','R:R'].map(h=><th key={h} style={S.th}>{h}</th>)}</tr></thead>
+                  <tbody>
+                    {/* Positions are fetched from dashboard data */}
+                    <tr><td colSpan={8} style={{...S.td, color:'var(--text2)', textAlign:'center'}}>
+                      {data.openPositions} positions open — details in logs
+                    </td></tr>
+                  </tbody>
+                </table>
+              )}
+            </div>
+          )}
+
+          {/* ═══ SIGNALS ═══ */}
+          {tab === 'signals' && (
+            <div style={S.card}>
+              <div style={S.cardTitle}>Signal History</div>
+              {signals.length===0 ? (
+                <div style={{color:'var(--text2)',padding:30,textAlign:'center'}}>No signals yet — start the bot</div>
+              ) : (
+                <table style={S.table}>
+                  <thead><tr>{['Time','Coin','Dir','Entry','Stop','RSI','Conf','Exec'].map(h=><th key={h} style={S.th}>{h}</th>)}</tr></thead>
+                  <tbody>
+                    {signals.slice(0,40).map((s,i) => (
+                      <tr key={i}>
+                        <td style={S.td}>{new Date(s.timestamp).toLocaleString()}</td>
+                        <td style={S.td}><span style={{fontWeight:700}}>{s.coin}</span></td>
+                        <td style={S.td}><span style={S.badge(s.direction==='LONG'?'var(--green)':'var(--red)')}>{s.direction}</span></td>
+                        <td style={S.td}>${s.entry?.toFixed(2)}</td>
+                        <td style={S.td}>${s.stop?.toFixed(2)}</td>
+                        <td style={S.td}>{s.rsi?.toFixed(1)}</td>
+                        <td style={S.td}>{(s.confidence*100).toFixed(1)}%</td>
+                        <td style={S.td}><span style={S.badge(s.executed?'var(--green)':'var(--text2)')}>{s.executed?'YES':'NO'}</span></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          )}
+
+          {/* ═══ JOURNAL ═══ */}
+          {tab === 'journal' && (
+            <div style={S.card}>
+              <div style={S.cardTitle}>Trade Journal ({trades.length} trades)</div>
+              {trades.length===0 ? (
+                <div style={{color:'var(--text2)',padding:30,textAlign:'center'}}>No closed trades yet</div>
+              ) : (
+                <table style={S.table}>
+                  <thead><tr>{['Coin','Dir','Entry','Exit','R Result','PnL','Reason','Time'].map(h=><th key={h} style={S.th}>{h}</th>)}</tr></thead>
+                  <tbody>
+                    {trades.filter(t=>t.status==='closed').slice(0,60).map((t,i) => (
+                      <tr key={i}>
+                        <td style={S.td}><span style={{fontWeight:700}}>{t.coin}</span></td>
+                        <td style={S.td}><span style={S.badge(t.direction==='LONG'?'var(--green)':'var(--red)')}>{t.direction}</span></td>
+                        <td style={S.td}>${t.entry?.toFixed(2)}</td>
+                        <td style={S.td}>${t.exit_price?.toFixed(2)}</td>
+                        <td style={S.td}><span style={{color:t.r_result>0?'var(--green)':'var(--red)',fontWeight:700}}>
+                          {t.r_result>0?'+':''}{t.r_result?.toFixed(1)}R
+                        </span></td>
+                        <td style={S.td}><span style={{color:t.pnl>0?'var(--green)':'var(--red)'}}>${t.pnl?.toFixed(0)}</span></td>
+                        <td style={S.td}><span style={S.badge(t.reason==='target'?'var(--green)':'var(--red)')}>{t.reason}</span></td>
+                        <td style={S.td}>{t.closed_at ? new Date(t.closed_at).toLocaleString() : '-'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          )}
+
+          {/* ═══ CONFIG ═══ */}
+          {tab === 'config' && (
+            <div style={S.grid('1fr 1fr')}>
+              <div style={S.card}>
+                <div style={S.cardTitle}>Risk Engine Parameters</div>
+                <div style={S.col}>
+                  {[
+                    { label:'Kelly Fraction (%)', key:'kellyFraction', min:5, max:50, step:5, mult:100 },
+                    { label:'Per-Trade Risk Cap (%)', key:'perTradeRiskMax', min:0.25, max:5, step:0.25, mult:100 },
+                    { label:'Portfolio Risk Cap (%)', key:'portRiskMax', min:2, max:15, step:1, mult:100 },
+                    { label:'Max Drawdown (%)', key:'maxDrawdown', min:10, max:50, step:5, mult:100 },
+                  ].map(({label, key, min, max, step, mult}) => (
+                    <div key={key}>
+                      <div style={{...S.label, marginBottom:4}}>{label}</div>
+                      <div style={S.row}>
+                        <input type="range" min={min} max={max} step={step}
+                          defaultValue={(data[key]||0)*mult}
+                          onChange={async (e) => {
+                            await api('/api/config', { method:'POST', body:{ [key]: parseFloat(e.target.value)/mult } });
+                          }}
+                          style={{flex:1, accentColor:'var(--accent)'}}
+                        />
+                        <span style={{minWidth:45,textAlign:'right',fontWeight:600,fontSize:12}}>{((data[key]||0)*mult).toFixed(1)}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+              <div style={S.card}>
+                <div style={S.cardTitle}>Actions</div>
+                <div style={S.col}>
+                  <div style={{padding:14,background:'var(--surface2)',borderRadius:6}}>
+                    <div style={{fontSize:11,fontWeight:600,marginBottom:6}}>Testing Period Recommendation</div>
+                    <div style={{fontSize:11,color:'var(--text2)',lineHeight:1.8}}>
+                      Run the observatory for <strong style={{color:'var(--text1)'}}>8–12 weeks minimum</strong> across different market conditions before considering real capital. Track:
+                      <br/>• Win rate stability (should converge after ~50 trades)
+                      <br/>• Max drawdown vs. expected
+                      <br/>• Sharpe ratio consistency
+                      <br/>• Regime switching effectiveness
+                      <br/>• Signal quality across all coin groups
+                    </div>
+                  </div>
+                  <button style={S.btn('var(--red)')} onClick={async () => {
+                    if (confirm('Reset all data? This cannot be undone.')) {
+                      await api('/api/reset', { method:'POST', body:{ equity:100000 }});
+                      refresh();
+                    }
+                  }}>RESET ALL DATA</button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* FOOTER */}
+          <div style={{padding:'10px 24px',borderTop:'1px solid var(--border)',display:'flex',justifyContent:'space-between',fontSize:10,color:'var(--text2)'}}>
+            <span>Open: {data.openPositions} · Closed: {data.totalTrades} · Equity: ${data.equity?.toLocaleString()}</span>
+            <span>⚠️ Paper trading observatory — real Binance data, no real money</span>
+          </div>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>

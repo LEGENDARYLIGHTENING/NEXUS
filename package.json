@@ -1,0 +1,18 @@
+{
+  "name": "nexus-observatory",
+  "version": "1.0.0",
+  "description": "Crypto trading bot observatory — paper trading with real Binance data",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.0",
+    "ws": "^8.18.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
