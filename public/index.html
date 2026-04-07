@@ -120,21 +120,48 @@
       const [signals, setSignals] = useState([]);
       const [candles, setCandles] = useState({});
       const [tab, setTab] = useState('dashboard');
+      const [sentiment, setSentiment] = useState([]);
+      const [snapshots, setSnapshots] = useState([]);
+      const [futurePlan, setFuturePlan] = useState(null);
+      const [learning, setLearning] = useState({ logs: [], stats: { total: 0, successRate: 0 } });
+      const [splitPerf, setSplitPerf] = useState({ tech: { count:0, winRate:0, pnl:0 }, research: { count:0, winRate:0, pnl:0 } });
       const [loading, setLoading] = useState(true);
       const pollRef = useRef(null);
 
       const refresh = useCallback(async () => {
         try {
-          const [dash, eq, tr, sig] = await Promise.all([
+          const [dash, eq, tr, sig, sent, snap, plan] = await Promise.all([
             api('/api/dashboard'),
             api('/api/equity?limit=300'),
             api('/api/trades?limit=100'),
             api('/api/signals?limit=50'),
+            api('/api/sentiment'),
+            api('/api/snapshots'),
+            api('/api/ai/plan'),
+            api('/api/ai/learning'),
           ]);
           setData(dash);
+          
+          // Compute Split Performance
+          const tech = tr.filter(t => t.source === 'TECHNICAL');
+          const res = tr.filter(t => t.source === 'RESEARCH');
+          const calculateS = (list) => {
+            const wins = list.filter(l => l.pnl > 0).length;
+            return {
+              count: list.length,
+              winRate: list.length > 0 ? (wins / list.length) * 100 : 0,
+              pnl: list.reduce((s,l) => s + l.pnl, 0)
+            };
+          };
+          setSplitPerf({ tech: calculateS(tech), research: calculateS(res) });
+
           setEquity(eq);
           setTrades(tr);
           setSignals(sig);
+          setSentiment(sent || []);
+          setSnapshots(snap || []);
+          setFuturePlan(plan);
+          setLearning(learning || { logs: [], stats: { total: 0, successRate: 0 } });
           setLoading(false);
         } catch(e) { console.error(e); }
       }, []);
@@ -194,7 +221,7 @@
 
           {/* TABS */}
           <div style={S.tabs}>
-            {['dashboard','risk','positions','signals','journal','config'].map(t => (
+            {['dashboard','risk','positions','ai','signals','journal','config'].map(t => (
               <button key={t} style={S.tab(tab===t)} onClick={()=>setTab(t)}>{t}</button>
             ))}
           </div>
@@ -202,26 +229,66 @@
           {/* ═══ DASHBOARD ═══ */}
           {tab === 'dashboard' && (
             <div>
-              <div style={S.grid()}>
+              <div style={S.grid('1fr 1fr 1fr 1fr')}>
                 <div style={S.card}>
-                  <div style={S.cardTitle}>Equity</div>
-                  <div style={{...S.stat, color:data.equity>=100000?'var(--green)':'var(--red)'}}>
+                  <div style={S.cardTitle}>Live Equity</div>
+                  <div style={{...S.stat, color:'var(--accent)'}}>
                     ${data.equity?.toLocaleString('en-US',{maximumFractionDigits:0})}
                   </div>
-                  <div style={{fontSize:11,color:'var(--text2)',marginTop:4}}>Peak: ${data.peakEquity?.toLocaleString()}</div>
+                  <div style={{fontSize:10,color:'var(--text2)',marginTop:4}}>Peak: ${data.peakEquity?.toLocaleString()}</div>
                 </div>
                 <div style={S.card}>
-                  <div style={S.cardTitle}>Drawdown</div>
+                  <div style={S.cardTitle}>Drawdown Brake</div>
                   <div style={{...S.stat, color:data.currentDD>0.1?'var(--red)':'var(--green)'}}>
                     {(data.currentDD*100).toFixed(2)}%
                   </div>
                   <ProgressBar pct={data.currentDD/0.25*100} color={data.currentDD>0.15?'var(--red)':'var(--yellow)'} />
                 </div>
                 <div style={S.card}>
-                  <div style={S.cardTitle}>Open Risk</div>
-                  <div style={S.statSm}>${data.openRisk?.toFixed(0)} <span style={{color:'var(--text2)',fontSize:11}}>/ ${(0.06*data.equity).toFixed(0)}</span></div>
+                  <div style={S.cardTitle}>Fortress Phase</div>
+                  <div style={{...S.statSm, color:'var(--green)'}}>
+                    {data.fortress?.state.replace('_',' ')}
+                  </div>
+                  <div style={{fontSize:10, color:'var(--text2)'}}>{data.fortress?.withdrawn ? 'Capital Secured' : 'Seeding Profit'}</div>
+                  <div style={{marginTop:6, fontSize:9, color:'var(--text2)'}}>
+                    Hold: <span style={{color:'var(--green)'}}>${data.fortress?.vault.toFixed(0)}</span>
+                  </div>
+                </div>
+                <div style={S.card}>
+                  <div style={S.cardTitle}>Open Portfolio Risk</div>
+                  <div style={S.statSm}>${data.openRisk?.toFixed(0)} <span style={{color:'var(--text2)',fontSize:10}}>/ Cap: ${(0.06*data.equity).toFixed(0)}</span></div>
                   <ProgressBar pct={(data.openRisk/(0.06*data.equity))*100} color="var(--accent)" />
-                  <div style={{fontSize:10,color:'var(--text2)',marginTop:4}}>{data.openPositions} positions open</div>
+                </div>
+              </div>
+
+              <div style={S.grid('1fr 1.5fr')}>
+                <div style={S.card}>
+                    <div style={S.cardTitle}>Wallet & Tax Guard</div>
+                    <div style={{...S.statSm, color:'var(--green)', fontSize:18}}>
+                        ${(data.equity - data.taxReserves).toFixed(0)}
+                    </div>
+                    <div style={{...S.label, color:'var(--text2)'}}>Spendable Cash (Post-Tax)</div>
+                    <div style={{marginTop:10, display:'flex', gap:20, fontSize:9, color:'var(--text2)'}}>
+                        <div>Tax: <span style={{color:'var(--red)'}}>${data.taxReserves?.toFixed(0)}</span></div>
+                        <div>TDS: <span style={{color:'var(--yellow)'}}>${data.tdsLocked?.toFixed(0)}</span></div>
+                        <div>Fees: <span>${data.totalFeesPaid?.toFixed(0)}</span></div>
+                    </div>
+                </div>
+
+                <div style={S.card}>
+                  <div style={S.cardTitle}>Strategy Battle Room</div>
+                  <div style={{...S.row, justifyContent:'space-between'}}>
+                    <div style={{fontSize:11, padding:'4px 10px', background:'var(--surface2)', borderRadius:4, borderLeft:`3px solid var(--accent)`}}>
+                        Active Intelligence: <strong style={{color:'var(--accent)'}}>{data.activeStrategy}</strong>
+                    </div>
+                    <div style={{display:'flex', gap:10}}>
+                        {['MONO','DUO','QUAD'].map(mode => (
+                            <div key={mode} style={{fontSize:10, opacity: data.activeStrategy === mode ? 1 : 0.4}}>
+                                {mode}: <span style={{fontWeight:700}}>{((data.strategyBattle?.[mode].wins / (data.strategyBattle?.[mode].trades || 1)) * 100).toFixed(0)}%</span>
+                            </div>
+                        ))}
+                    </div>
+                  </div>
                 </div>
               </div>
 
@@ -229,6 +296,15 @@
                 <div style={S.card}>
                   <div style={S.cardTitle}>Equity Curve</div>
                   <EquityCurve data={equity} />
+                  <div style={{marginTop:20, padding:14, background:'var(--surface2)', borderRadius:6, borderLeft:`3px solid ${data.dailyPnL < 0 ? 'var(--red)' : 'var(--green)'}`}}>
+                    <div style={S.cardTitle}>Daily PnL Guardrail</div>
+                    <div style={{...S.stat, fontSize:20, color: data.dailyPnL < 0 ? 'var(--red)' : 'var(--green)'}}>
+                      {data.dailyPnL < 0 ? '-' : '+'}${Math.abs(data.dailyPnL || 0).toFixed(0)}
+                    </div>
+                    <div style={{...S.label, marginTop:4}}>
+                      Halt at: -{(data.dailyStopLoss*100).toFixed(1)}% / Target: +{(data.dailyProfitTarget*100).toFixed(1)}%
+                    </div>
+                  </div>
                 </div>
                 <div style={S.card}>
                   <div style={S.cardTitle}>Performance</div>
@@ -340,6 +416,166 @@
             </div>
           )}
 
+          {/* ═══ AI / GEOPOLITICS ═══ */}
+          {tab === 'ai' && (
+            <div>
+              {futurePlan && (
+                <div style={{...S.card, borderLeft:'4px solid var(--purple)', marginBottom:20}}>
+                  <div style={{...S.row, justifyContent:'space-between'}}>
+                    <div style={S.cardTitle}>Gemma: Bulletproof Strategy for Tomorrow</div>
+                    <span style={S.badge('var(--purple)')}>CONFIDENCE: {futurePlan.confidence}%</span>
+                  </div>
+                  <div style={{marginTop:12, fontSize:15, fontWeight:600, color:'var(--purple)'}}>Plan: {futurePlan.plan}</div>
+                  <div style={{marginTop:10, fontSize:12, lineHeight:1.6, background:'var(--surface2)', padding:12, borderRadius:4}}>
+                    <strong style={{color:'var(--accent)'}}>Self-Correction / Reasoning:</strong> {futurePlan.reasoning}
+                  </div>
+                  <div style={{marginTop:10, fontSize:11, color:'var(--text2)', display:'grid', gridTemplateColumns:'1fr 1fr', gap:10}}>
+                    <div style={{padding:8, background:'#ef444408', borderRadius:4}}>
+                      <strong style={{color:'var(--red)'}}>Precautions/Filters:</strong> {futurePlan.precautions}
+                    </div>
+                    <div style={{padding:8, background:'#22c55e08', borderRadius:4}}>
+                      <strong style={{color:'var(--green)'}}>Risk Advice:</strong> {futurePlan.advice}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div style={S.grid('1.5fr 1fr 1fr')}>
+                <div style={S.card}>
+                  <ProgressBar pct={learning.stats.successRate} color="var(--purple)" />
+                  <div style={{...S.label, marginTop:6}}>{learning.stats.total} strategies verified to date</div>
+                </div>
+                <div style={S.card}>
+                  <div style={S.cardTitle}>Dataset Harvest (Goal: 10,000)</div>
+                  <div style={S.stat}>
+                    {data.datasetStats?.count?.toLocaleString() || 0}
+                  </div>
+                  <ProgressBar 
+                    pct={((data.datasetStats?.count || 0) / 10000) * 100} 
+                    color="var(--green)" 
+                  />
+                  <div style={{...S.label, marginTop:6}}>
+                    {((data.datasetStats?.count || 0) / 10000 * 100).toFixed(1)}% of 10k threshold reached
+                  </div>
+                </div>
+                {/* Manual MOO remains here */}
+                <div style={S.card}>
+                  <div style={S.cardTitle}>Manual Event Overwrite (MOO)</div>
+                  <form style={S.col} onSubmit={async (e) => {
+                    e.preventDefault();
+                    const d = new FormData(e.target);
+                    const res = await api('/api/sentiment/inject', {
+                      method: 'POST',
+                      body: {
+                        coin: d.get('coin'),
+                        score: parseFloat(d.get('score')),
+                        text: d.get('text'),
+                        source: 'User Override'
+                      }
+                    });
+                    if (res.status === 'injected') {
+                      refresh();
+                      e.target.reset();
+                    }
+                  }}>
+                    <div style={S.row}>
+                      <select name="coin" style={{background:'#22c55e10', color:'var(--text1)', flex:1, border:'1px solid var(--border)', padding:'8px 12px', borderRadius:4, fontFamily:'var(--font-mono)'}}>
+                        {coins.map(c => <option key={c.id} value={c.id}>{c.id}</option>)}
+                      </select>
+                      <input name="score" type="number" step="0.1" min="-1" max="1" placeholder="Score (-1 to 1)" style={{background:'#22c55e10', color:'var(--text1)', flex:1, border:'1px solid var(--border)', padding:'8px 12px', borderRadius:4, fontFamily:'var(--font-mono)'}} required />
+                    </div>
+                    <textarea name="text" placeholder="Describe the geopolitical event..." style={{background:'#22c55e10', color:'var(--text1)', width:'100%', height:60, border:'1px solid var(--border)', padding:8, borderRadius:4, fontFamily:'var(--font-mono)'}} required />
+                    <button type="submit" style={S.btn('var(--purple)')}>INJECT GEOPOLITICAL ALPHA</button>
+                  </form>
+                  <div style={{marginTop:20, borderTop:'1px solid var(--border)', paddingTop:16}}>
+                    <button 
+                      style={{...S.btn('transparent'), border:'1px solid var(--purple)', color:'var(--purple)', width:'100%'}}
+                      onClick={async () => {
+                        const res = await api('/api/ai/plan', { method:'POST' });
+                        if (res) refresh();
+                      }}
+                    >
+                      ↺ MANUALLY TRIGGER AI PLANNING LOOP
+                    </button>
+                    <div style={{fontSize:9, color:'var(--text2)', marginTop:6, textAlign:'center'}}>
+                      System automatically triggers Gemma planning every 24 hours
+                    </div>
+                  </div>
+                </div>
+                <div style={S.card}>
+                  <div style={S.cardTitle}>Sentiment Index</div>
+                  <div style={S.col}>
+                    {coins.map(c => {
+                      const s = sentiment.find(st => st.coin === c.id);
+                      const score = s ? s.score : 0;
+                      return (
+                        <div key={c.id} style={{...S.row, justifyContent:'space-between'}}>
+                          <span style={{fontWeight:700}}>{c.id}</span>
+                          <span style={S.badge(score >= 0 ? 'var(--green)' : 'var(--red)')}>
+                            {score.toFixed(2)}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              <div style={S.grid('1fr 1fr')}>
+                <div style={S.card}>
+                  <div style={S.cardTitle}>Self-Correction Log</div>
+                  <div style={{maxHeight:300, overflow:'auto'}}>
+                    {learning.logs.map((l,i) => (
+                      <div key={i} style={{padding:'8px 10px', marginBottom:8, background:'var(--surface2)', borderRadius:4, borderLeft:`3px solid ${l.status==='SUCCESS'?'var(--green)':'var(--red)'}`}}>
+                        <div style={{...S.row, justifyContent:'space-between', marginBottom:4}}>
+                          <span style={{fontSize:10, fontWeight:700, color:l.status==='SUCCESS'?'var(--green)':'var(--red)'}}>{l.status}</span>
+                          <span style={{fontSize:9, color:'var(--text2)'}}>{new Date(l.timestamp).toLocaleString()}</span>
+                        </div>
+                        <div style={{fontSize:10, lineHeight:1.4}}>{l.evaluation}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+                <div style={S.card}>
+                  <div style={S.cardTitle}>Geopolitical Context (X/News)</div>
+                  <div style={{maxHeight:400, overflow:'auto'}}>
+                    <table style={S.table}>
+                      <thead><tr><th style={S.th}>Coin</th><th style={S.th}>Score</th><th style={S.th}>Observation</th><th style={S.th}>Time</th></tr></thead>
+                      <tbody>
+                        {sentiment.map((s,i) => (
+                          <tr key={i}>
+                            <td style={S.td}><span style={{fontWeight:700}}>{s.coin}</span></td>
+                            <td style={S.td}><span style={{color:s.score>0?'var(--green)':'var(--red)', fontWeight:700}}>{s.score}</span></td>
+                            <td style={S.td}>{s.text}</td>
+                            <td style={S.td}>{new Date(s.timestamp).toLocaleTimeString()}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+                <div style={S.card}>
+                  <div style={S.cardTitle}>Volatility Snapshots (Phase I)</div>
+                  <div style={{maxHeight:400, overflow:'auto'}}>
+                    <table style={S.table}>
+                      <thead><tr><th style={S.th}>Coin</th><th style={S.th}>Move</th><th style={S.th}>Price</th><th style={S.th}>Reasoning / Context</th></tr></thead>
+                      <tbody>
+                        {snapshots.map((s,i) => (
+                          <tr key={i}>
+                            <td style={S.td}><span style={{fontWeight:700}}>{s.coin}</span></td>
+                            <td style={S.td}><span style={S.badge(s.data.pctChange > 0 ? 'var(--green)' : 'var(--red)')}>{s.data.pctChange.toFixed(2)}%</span></td>
+                            <td style={S.td}>${s.data.price?.toFixed(2)}</td>
+                            <td style={{...S.td, fontSize:10, color:'var(--text2)'}}>{s.data.sentimentText}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* ═══ POSITIONS ═══ */}
           {tab === 'positions' && (
             <div style={S.card}>
@@ -390,31 +626,55 @@
 
           {/* ═══ JOURNAL ═══ */}
           {tab === 'journal' && (
-            <div style={S.card}>
-              <div style={S.cardTitle}>Trade Journal ({trades.length} trades)</div>
-              {trades.length===0 ? (
-                <div style={{color:'var(--text2)',padding:30,textAlign:'center'}}>No closed trades yet</div>
-              ) : (
-                <table style={S.table}>
-                  <thead><tr>{['Coin','Dir','Entry','Exit','R Result','PnL','Reason','Time'].map(h=><th key={h} style={S.th}>{h}</th>)}</tr></thead>
-                  <tbody>
-                    {trades.filter(t=>t.status==='closed').slice(0,60).map((t,i) => (
-                      <tr key={i}>
-                        <td style={S.td}><span style={{fontWeight:700}}>{t.coin}</span></td>
-                        <td style={S.td}><span style={S.badge(t.direction==='LONG'?'var(--green)':'var(--red)')}>{t.direction}</span></td>
-                        <td style={S.td}>${t.entry?.toFixed(2)}</td>
-                        <td style={S.td}>${t.exit_price?.toFixed(2)}</td>
-                        <td style={S.td}><span style={{color:t.r_result>0?'var(--green)':'var(--red)',fontWeight:700}}>
-                          {t.r_result>0?'+':''}{t.r_result?.toFixed(1)}R
-                        </span></td>
-                        <td style={S.td}><span style={{color:t.pnl>0?'var(--green)':'var(--red)'}}>${t.pnl?.toFixed(0)}</span></td>
-                        <td style={S.td}><span style={S.badge(t.reason==='target'?'var(--green)':'var(--red)')}>{t.reason}</span></td>
-                        <td style={S.td}>{t.closed_at ? new Date(t.closed_at).toLocaleString() : '-'}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
+            <div>
+              <div style={{...S.grid('1fr 1fr'), marginBottom:20}}>
+                <div style={S.card}>
+                  <div style={S.cardTitle}>[TECHNICAL] Accuracy</div>
+                  <div style={S.stat}>{splitPerf.tech.winRate.toFixed(1)}%</div>
+                  <div style={S.label}>Total PnL: <span style={{color:splitPerf.tech.pnl<0?'var(--red)':'var(--green)'}}>${splitPerf.tech.pnl.toFixed(0)}</span> ({splitPerf.tech.count} trades)</div>
+                </div>
+                <div style={S.card}>
+                  <div style={S.cardTitle}>[RESEARCH] Accuracy</div>
+                  <div style={S.stat}>{splitPerf.research.winRate.toFixed(1)}%</div>
+                  <div style={S.label}>Total PnL: <span style={{color:splitPerf.research.pnl<0?'var(--red)':'var(--green)'}}>${splitPerf.research.pnl.toFixed(0)}</span> ({splitPerf.research.count} trades)</div>
+                </div>
+              </div>
+              <div style={S.card}>
+                <div style={S.cardTitle}>Trade Journal ({trades.length} trades)</div>
+                {trades.length===0 ? (
+                  <div style={{color:'var(--text2)',padding:30,textAlign:'center'}}>No closed trades yet</div>
+                ) : (
+                  <table style={S.table}>
+                    <thead><tr>{['Coin','Dir','Entry','Exit','R Result','PnL/Net','Fee/Tax','Time'].map(h=><th key={h} style={S.th}>{h}</th>)}</tr></thead>
+                    <tbody>
+                      {trades.filter(t=>t.status==='closed').slice(0,60).map((t,i) => (
+                        <tr key={i}>
+                          <td style={S.td}><span style={{fontWeight:700}}>{t.coin}</span></td>
+                          <td style={S.td}><span style={S.badge(t.direction==='LONG'?'var(--green)':'var(--red)')}>{t.direction}</span></td>
+                          <td style={S.td}>${t.entry?.toFixed(2)}</td>
+                          <td style={S.td}>${t.exitPrice?.toFixed(2)}</td>
+                          <td style={S.td}><span style={{color:t.pnl>0?'var(--green)':'var(--red)',fontWeight:700}}>
+                            {t.pnl > 0 ? '+' : ''}{(t.pnl / t.riskCash).toFixed(1)}R
+                          </span></td>
+                          <td style={S.td}>
+                            <div style={{...S.col, gap:2}}>
+                              <span style={{color:t.pnl>0?'var(--green)':'var(--red)', fontWeight:700}}>${t.pnl?.toFixed(0)}</span>
+                              <span style={{fontSize:9, opacity:0.6}}>Net: ${t.netPnl?.toFixed(0)}</span>
+                            </div>
+                          </td>
+                          <td style={S.td}>
+                            <div style={{fontSize:9, color:'var(--text2)'}}>
+                              Fee: -${t.fees?.toFixed(1)}<br/>
+                              Tax/TDS: -${(t.taxEstimate + t.tds)?.toFixed(1)}
+                            </div>
+                          </td>
+                          <td style={S.td}>{t.closedAt ? new Date(t.closedAt).toLocaleString() : '-'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
             </div>
           )}
 
@@ -450,14 +710,17 @@
                 <div style={S.cardTitle}>Actions</div>
                 <div style={S.col}>
                   <div style={{padding:14,background:'var(--surface2)',borderRadius:6}}>
-                    <div style={{fontSize:11,fontWeight:600,marginBottom:6}}>Testing Period Recommendation</div>
+                    <div style={{fontSize:11,fontWeight:600,marginBottom:8,color:'var(--accent)',textTransform:'uppercase'}}>The 10-Week Autonomous Mission</div>
                     <div style={{fontSize:11,color:'var(--text2)',lineHeight:1.8}}>
-                      Run the observatory for <strong style={{color:'var(--text1)'}}>8–12 weeks minimum</strong> across different market conditions before considering real capital. Track:
-                      <br/>• Win rate stability (should converge after ~50 trades)
-                      <br/>• Max drawdown vs. expected
-                      <br/>• Sharpe ratio consistency
-                      <br/>• Regime switching effectiveness
-                      <br/>• Signal quality across all coin groups
+                      The bot is now configured for a <strong style={{color:'var(--text1)'}}>10-week evolution phase</strong>. It will operate 24/7 with zero manual intervention required.
+                      <br/>
+                      <br/><strong>Phase Goals:</strong>
+                      <br/>• <strong style={{color:'var(--text1)'}}>10k Event Harvest</strong>: Accumulate 10,000 high-fidelity training pairs.
+                      <br/>• <strong style={{color:'var(--text1)'}}>Hybrid Learning</strong>: Gemma will self-correct using both PnL and Missed Opportunities.
+                      <br/>• <strong style={{color:'var(--text1)'}}>Wallet & Tax Guard</strong>: Continuous tracking of net spendable cash (Post-30% Tax).
+                      <br/>
+                      <br/><strong>Your Only Task:</strong>
+                      <br/>Ensure the server remains powered and your API keys (Binance/NewsAPI) remain active. The machine will handle the rest.
                     </div>
                   </div>
                   <button style={S.btn('var(--red)')} onClick={async () => {

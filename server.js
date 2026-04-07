@@ -1,7 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
 // NEXUS OBSERVATORY — Main Server
-// Express API + Binance live data + Risk Engine + Dashboard
 // ═══════════════════════════════════════════════════════════════
+require('dotenv').config();
 
 const express = require('express');
 const cors = require('cors');
@@ -9,6 +9,7 @@ const WebSocket = require('ws');
 const path = require('path');
 const { RiskEngine, SignalEngine } = require('./risk-engine');
 const DataStore = require('./data-store');
+const AIEngine = require('./ai-engine');
 
 // ─── CONFIG ───
 const PORT = process.env.PORT || 3000;
@@ -35,6 +36,7 @@ app.use(express.static(path.join(__dirname, 'public')));
 const db = new DataStore(path.join(__dirname, 'data'));
 const riskEngine = new RiskEngine();
 const signalEngine = new SignalEngine();
+const aiEngine = new AIEngine(db);
 
 // ─── RESTORE STATE ───
 const savedState = db.getState('risk_engine');
@@ -172,6 +174,27 @@ function connectBinanceWS() {
 function botTick() {
   if (!botRunning) return;
 
+  // ─── 0. Daily Reset ───
+  const today = new Date().toDateString();
+  if (riskEngine.lastResetDate !== today) {
+    riskEngine.dailyPnL = 0;
+    riskEngine.lastResetDate = today;
+    addLog('Daily PnL Reset', 'info');
+  }
+
+  // ─── 1. Update Market Data ───
+  riskEngine.candleCache = candleCache; // Pass cache for Trend-Shield
+
+  // ─── AI: Strategy Optimization ───
+  // Gemma determines the most "Authentic" strategy based on virtual battle stats
+  const performance = riskEngine.getPerformance();
+  const bestStrategy = aiEngine.determineBestStrategy(performance.strategyBattle);
+  signalEngine.activeStrategy = bestStrategy;
+  riskEngine.activeStrategy = bestStrategy;
+
+  // ─── AI: Simulated Alpha / Sentiment ───
+  aiEngine.generateSimulatedAlpha(COINS);
+
   // ─── 1. Check open positions against live prices ───
   const closed = riskEngine.checkPositions(livePrices);
   for (const trade of closed) {
@@ -196,13 +219,32 @@ function botTick() {
 
   // ─── 3. Scan for new signals ───
   for (const coin of COINS) {
+    // ─── AI: Tag significant price moves ───
+    const candles = candleCache[coin.id];
+    if (candles && candles.length > 2) {
+      const prev = candles[candles.length - 2][4];
+      const cur = livePrices[coin.id];
+      const pct = (cur - prev) / prev * 100;
+      if (Math.abs(pct) >= 1.5) {
+        aiEngine.tagPriceMove(coin.id, pct, cur);
+        addLog(`[AI] Marked ${coin.id} volatility (${pct.toFixed(1)}%) with current sentiment`, 'info');
+      }
+    }
+
     // Don't open multiple positions on same coin
     if (riskEngine.openPositions.find(p => p.coin === coin.id)) continue;
 
-    const candles = candleCache[coin.id];
     if (!candles || candles.length < 30) continue;
 
-    const signal = signalEngine.evaluate(coin.id, coin.group, candles);
+    const result = signalEngine.evaluate(coin.id, coin.group, candles);
+    if (!result) continue;
+
+    // Record battle stats for the AI to analyze later
+    if (result.results) {
+        riskEngine.updateBattleStats(result.results);
+    }
+
+    const signal = result.direction ? result : null;
     if (!signal) continue;
 
     // ─── 4. Size through risk engine ───
@@ -214,16 +256,38 @@ function botTick() {
         db.saveTrade(pos);
         db.saveSignal(signal, true);
         addLog(
-          `✅ ${pos.direction} ${pos.coin} | Entry: $${pos.entry.toFixed(2)} | ` +
-          `Stop: $${pos.stop.toFixed(2)} | Target: $${pos.target.toFixed(2)} | ` +
-          `Risk: $${pos.riskCash.toFixed(0)} | R:R ${pos.rr.toFixed(1)} | ` +
-          `Kelly f=${pos.kellyF.toFixed(4)}`,
+          `✅ [TECHNICAL] ${pos.direction} ${pos.coin} | Entry: $${pos.entry.toFixed(2)} | ` +
+          `Stop: $${pos.stop.toFixed(2)} | Target: $${pos.target.toFixed(2)}`,
           'success'
         );
       }
     } else {
       db.saveSignal(signal, false, sized.reason);
       addLog(`⚠️ ${signal.coin} ${signal.direction} rejected: ${sized.reason}`, 'warn');
+    }
+  }
+
+  // ─── 5. Scan for RESEARCH signals (AI Plans) ───
+  const latestPlan = db.getFuturePlans(1)[0];
+  if (latestPlan) {
+    for (const coin of COINS) {
+      if (riskEngine.openPositions.some(p => p.coin === coin.id)) continue;
+      
+      const candles = candleCache[coin.id];
+      const atr = candles ? signalEngine.computeATR(candles) : null;
+      const resSignal = signalEngine.evaluateResearch(coin.id, coin.group, latestPlan, livePrices[coin.id], atr);
+      
+      if (resSignal) {
+        const sized = riskEngine.sizePosition(resSignal);
+        if (sized.approved) {
+          const pos = riskEngine.openPosition(sized);
+          if (pos) {
+            db.saveTrade(pos);
+            db.saveSignal(resSignal, true);
+            addLog(`🚀 [RESEARCH] ${pos.coin} ${pos.direction} (Confidence: ${latestPlan.confidence}%)`, 'success');
+          }
+        }
+      }
     }
   }
 
@@ -252,7 +316,12 @@ app.get('/api/dashboard', (req, res) => {
       price: livePrices[c.id] || 0,
       hasData: !!candleCache[c.id],
     })),
+    datasetStats: db.getDatasetStats()
   });
+});
+
+app.get('/api/dataset/stats', (req, res) => {
+  res.json(db.getDatasetStats());
 });
 
 // ─── Performance metrics ───
@@ -305,6 +374,40 @@ app.get('/api/logs', (req, res) => {
 // ─── Stats ───
 app.get('/api/stats', (req, res) => {
   res.json(db.getStats());
+});
+
+// ─── AI / Sentiment ───
+app.get('/api/sentiment', (req, res) => {
+  res.json(db.getSentiment(50));
+});
+
+app.post('/api/sentiment/inject', (req, res) => {
+  const { coin, score, text, source } = req.body;
+  if (!coin || score === undefined) return res.status(400).json({ error: 'Missing coin or score' });
+  aiEngine.injectEvent(coin, score, text || 'Manual Entry', source || 'User');
+  res.json({ status: 'injected' });
+});
+
+app.get('/api/snapshots', (req, res) => {
+  res.json(db._snapshots.slice(0, 100));
+});
+
+// ─── AI / FUTURE PLAN ───
+app.get('/api/ai/plan', (req, res) => {
+  res.json(db.getFuturePlans(1)[0] || null);
+});
+
+app.post('/api/ai/plan', async (req, res) => {
+  const trades = db.getTrades(500);
+  const result = await aiEngine.automatedFuturePlanner(trades, COINS, candleCache);
+  res.json(result);
+});
+
+app.get('/api/ai/learning', (req, res) => {
+  res.json({
+    logs: db.getLearningLogs(50),
+    stats: db.getLearningStats()
+  });
 });
 
 // ─── Bot control ───
@@ -415,6 +518,14 @@ async function start() {
 
   // Connect WebSocket for live updates
   connectBinanceWS();
+
+  // AI: Automated Future Planner (Runs every 24 hours)
+  setInterval(async () => {
+    const trades = db.getTrades(500);
+    if (trades.length > 0) {
+      await aiEngine.automatedFuturePlanner(trades, COINS);
+    }
+  }, 24 * 60 * 60 * 1000);
 
   // Start server
   app.listen(PORT, '0.0.0.0', () => {

@@ -17,6 +17,10 @@ class DataStore {
       signals: path.join(this.dir, 'signals.json'),
       state: path.join(this.dir, 'state.json'),
       candles: path.join(this.dir, 'candles.json'),
+      sentiment: path.join(this.dir, 'sentiment.json'),
+      snapshots: path.join(this.dir, 'snapshots.json'),
+      future_plans: path.join(this.dir, 'plans.json'),
+      learning_logs: path.join(this.dir, 'learning.json'),
     };
 
     this._trades = this._load(this.files.trades, []);
@@ -24,6 +28,10 @@ class DataStore {
     this._signals = this._load(this.files.signals, []);
     this._state = this._load(this.files.state, {});
     this._candles = this._load(this.files.candles, {});
+    this._sentiment = this._load(this.files.sentiment, []);
+    this._snapshots = this._load(this.files.snapshots, []);
+    this._future_plans = this._load(this.files.future_plans, []);
+    this._learning_logs = this._load(this.files.learning_logs, []);
 
     this._dirty = new Set();
     this._saveTimer = null;
@@ -51,7 +59,11 @@ class DataStore {
           : key === 'equity' ? this._equity
           : key === 'signals' ? this._signals
           : key === 'state' ? this._state
-          : key === 'candles' ? this._candles : null;
+          : key === 'candles' ? this._candles 
+          : key === 'sentiment' ? this._sentiment
+          : key === 'snapshots' ? this._snapshots
+          : key === 'future_plans' ? this._future_plans
+          : key === 'learning_logs' ? this._learning_logs : null;
         if (data !== null) {
           fs.writeFileSync(this.files[key], JSON.stringify(data), 'utf8');
         }
@@ -103,6 +115,55 @@ class DataStore {
     return this._signals.slice(0, limit);
   }
 
+  saveSentiment(coin, score, text = '', source = 'X') {
+    this._sentiment.unshift({ coin, score, text, source, timestamp: Date.now() });
+    if (this._sentiment.length > 5000) this._sentiment = this._sentiment.slice(0, 5000);
+    this._markDirty('sentiment');
+  }
+
+  getSentiment(limit = 100) {
+    return this._sentiment.slice(0, limit);
+  }
+
+  saveSnapshot(coin, data) {
+    this._snapshots.unshift({ coin, data, timestamp: Date.now() });
+    if (this._snapshots.length > 1000) this._snapshots = this._snapshots.slice(0, 1000);
+    this._markDirty('snapshots');
+  }
+
+  saveFuturePlan(plan) {
+    this._future_plans.unshift({ ...plan, timestamp: Date.now() });
+    if (this._future_plans.length > 100) this._future_plans = this._future_plans.slice(0, 100);
+    this._markDirty('future_plans');
+  }
+
+  getFuturePlans(limit = 10) {
+    return this._future_plans.slice(0, limit);
+  }
+
+  getSnapshots(limit = 50) {
+    return this._snapshots.slice(0, limit);
+  }
+
+  saveLearningLog(log) {
+    this._learning_logs.unshift({ ...log, timestamp: Date.now() });
+    if (this._learning_logs.length > 500) this._learning_logs = this._learning_logs.slice(0, 500);
+    this._markDirty('learning_logs');
+  }
+
+  getLearningLogs(limit = 50) {
+    return this._learning_logs.slice(0, limit);
+  }
+
+  getLearningStats() {
+    const total = this._learning_logs.length;
+    const successes = this._learning_logs.filter(l => l.status === 'SUCCESS').length;
+    return {
+      total,
+      successRate: total > 0 ? (successes / total) * 100 : 0
+    };
+  }
+
   setState(key, value) {
     this._state[key] = { value, updated_at: Date.now() };
     this._markDirty('state');
@@ -124,6 +185,33 @@ class DataStore {
       totalPnl: trades.reduce((s, t) => s + (t.pnl || 0), 0),
       avgR: trades.length > 0 ? trades.reduce((s, t) => s + (t.rResult || 0), 0) / trades.length : 0,
     };
+  }
+
+  saveTrainingPair(pair) {
+    const fs = require('fs');
+    const path = require('path');
+    const filePath = path.join(this.baseDir, 'dataset_10k.jsonl');
+    const line = JSON.stringify(pair) + '\n';
+    fs.appendFileSync(filePath, line);
+    
+    // Track stats
+    const statsPath = path.join(this.baseDir, 'dataset_stats.json');
+    let stats = { count: 0 };
+    try {
+      if (fs.existsSync(statsPath)) stats = JSON.parse(fs.readFileSync(statsPath));
+    } catch (e) {}
+    stats.count++;
+    fs.writeFileSync(statsPath, JSON.stringify(stats));
+  }
+
+  getDatasetStats() {
+    const fs = require('fs');
+    const path = require('path');
+    const statsPath = path.join(this.baseDir, 'dataset_stats.json');
+    try {
+      if (fs.existsSync(statsPath)) return JSON.parse(fs.readFileSync(statsPath));
+    } catch (e) {}
+    return { count: 0 };
   }
 
   close() { this._flush(); }

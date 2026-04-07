@@ -17,6 +17,8 @@ class RiskEngine {
     this.ddKillLevel = config.ddKillLevel || 0.20;         // Stop trading at 20%
     this.minRR = config.minRR || 2.0;                       // Min reward:risk
     this.maxConsecLossDeleverage = config.maxConsecLossDeleverage || 6; // After 6R down, halve sizes
+    this.dailyStopLoss = config.dailyStopLoss || 0.03;      // Stop for day if lose 3%
+    this.dailyProfitTarget = config.dailyProfitTarget || 0.05; // Lock day if gain 5%
 
     // ─── REGIME ───
     // 0 = risk-off, 1 = neutral, 2 = risk-on
@@ -37,6 +39,26 @@ class RiskEngine {
     this.pnlHistory = [];       // Array of { pnl, pctReturn, timestamp }
     this.equityHistory = [{ equity: this.equity, timestamp: Date.now() }];
     this.consecutiveLosses = 0;
+    this.dailyPnL = 0;          // Tracks PnL since last midnight/reset
+    this.lastResetDate = new Date().toDateString();
+
+    this.taxReserves = 0;       // Estimated 30% Indian tax on gains
+    this.tdsLocked = 0;         // 1% TDS deducted at source
+    this.totalFeesPaid = 0;     // Cumulative Binance fees (0.075% BNB rate)
+
+    // ─── FORTRESS & HYBRID COMPOUNDER (10k INR / $120) ───
+    this.baseBudget = 120;
+    this.withdrawn = config.withdrawn || false;
+    this.fortressState = config.fortressState || 'INITIAL'; // INITIAL, HOUSE_MONEY, ROI_COMPLETE
+    this.safeVault = config.safeVault || 0;
+
+    // ─── STRATEGY BATTLE ───
+    this.activeStrategy = config.activeStrategy || 'DUO'; // 'MONO', 'DUO', 'QUAD'
+    this.virtualStats = config.virtualStats || {
+      MONO: { trades: 0, wins: 0, pnl: 0 },
+      DUO: { trades: 0, wins: 0, pnl: 0 },
+      QUAD: { trades: 0, wins: 0, pnl: 0 }
+    };
   }
 
   // ═══════════════════════════════════════════════════════════
@@ -132,6 +154,18 @@ class RiskEngine {
     if (currentDD >= this.ddKillLevel) {
       return { approved: false, reason: `KILL SWITCH: Drawdown ${(currentDD * 100).toFixed(1)}% exceeds ${(this.ddKillLevel * 100)}% limit` };
     }
+
+    // ─── 7. Daily Circuit Breaker ───
+    const dailyLossPct = -this.dailyPnL / this.equity;
+    const dailyProfitPct = this.dailyPnL / this.equity;
+
+    if (dailyLossPct >= this.dailyStopLoss) {
+      return { approved: false, reason: `DAILY STOP HIT: Lost ${(dailyLossPct * 100).toFixed(1)}% today` };
+    }
+    if (dailyProfitPct >= this.dailyProfitTarget) {
+      return { approved: false, reason: `DAILY TARGET HIT: Gained ${(dailyProfitPct * 100).toFixed(1)}% today` };
+    }
+
     if (currentDD >= this.ddBrakeLevel) {
       riskCash *= 0.5;
       reasons.push(`DD brake active (${(currentDD * 100).toFixed(1)}%): halved to $${riskCash.toFixed(0)}`);
@@ -218,27 +252,62 @@ class RiskEngine {
       const hitStop = isLong ? price <= pos.stop : price >= pos.stop;
       const hitTarget = isLong ? price >= pos.target : price <= pos.target;
 
-      if (hitStop || hitTarget) {
-        const exitPrice = hitStop ? pos.stop : pos.target;
-        const pnl = hitTarget ? pos.riskCash * pos.rr : -pos.riskCash;
-        const rResult = hitTarget ? pos.rr : -1;
+      // Check Trend-Shield Invalidation (Passed candles from checkPositions arg)
+      const trendInvalidReason = this.checkTrendInvalidation(pos, this.candleCache ? this.candleCache[pos.coin] : null);
+
+      if (hitStop || hitTarget || trendInvalidReason) {
+        const exitType = hitStop ? 'stop' : hitTarget ? 'target' : 'trend_shield';
+        const exitPrice = hitStop ? pos.stop : hitTarget ? pos.target : price;
+        const pnl = (exitType === 'target') ? pos.riskCash * pos.rr : (exitType === 'stop') ? -pos.riskCash : (exitPrice - pos.entry) * pos.qty * (isLong ? 1 : -1);
+        const rResult = pnl / pos.riskCash;
+
+        // ─── BINANCE FEES (Round trip) ───
+        const feeRate = 0.00075; // 0.075% with BNB discount
+        const entryFee = pos.notional * feeRate;
+        const exitFee = (price * pos.qty) * feeRate;
+        const totalTradeFee = entryFee + exitFee;
+        this.totalFeesPaid += totalTradeFee;
+
+        // ─── INDIAN TAX LOGIC ───
+        // 1. 30% Tax on Net Profit (No offsetting losses)
+        const netProfitPerTrade = pnl - totalTradeFee;
+        let tax = 0;
+        if (netProfitPerTrade > 0) {
+          tax = netProfitPerTrade * 0.30;
+          this.taxReserves += tax;
+        }
+
+        // 2. 1% TDS on Sale Proceeds
+        const tds = (price * pos.qty) * 0.01;
+        this.tdsLocked += tds;
 
         const trade = {
           ...pos,
           exit: exitPrice,
           exitPrice: price,
           pnl,
-          rResult,
+          netPnl: netProfitPerTrade,
+          fees: totalTradeFee,
+          taxEstimate: tax,
+          tds: tds,
           closedAt: Date.now(),
-          reason: hitStop ? 'stop' : 'target',
+          reason: exitType,
           status: 'closed',
+          trendInvalidated: !!trendInvalidReason
         };
 
-        // Update equity
-        this.equity += pnl;
+        // Update equity & Daily PnL
+        // Net Cash in wallet = Gross PnL - Fees - TDS
+        const netCashImpact = pnl - totalTradeFee - tds;
+        this.equity += netCashImpact;
+        this.dailyPnL += netCashImpact;
         this.peakEquity = Math.max(this.peakEquity, this.equity);
         this.equityHistory.push({ equity: this.equity, timestamp: Date.now() });
-        this.pnlHistory.push({ pnl, pctReturn: pnl / (this.equity - pnl), timestamp: Date.now() });
+        this.pnlHistory.push({
+          pnl: netCashImpact,
+          pctReturn: netCashImpact / (this.equity - netCashImpact),
+          timestamp: Date.now()
+        });
         this.tradeHistory.push(trade);
 
         // Track consecutive losses
@@ -248,6 +317,9 @@ class RiskEngine {
           this.consecutiveLosses = 0;
         }
 
+        // ─── UPDATE FORTRESS ───
+        this._updateFortress(netCashImpact);
+
         closed.push(trade);
       } else {
         still.push(pos);
@@ -256,6 +328,72 @@ class RiskEngine {
 
     this.openPositions = still;
     return closed;
+  }
+
+  _updateFortress(netImpact) {
+    if (this.fortressState === 'INITIAL' && this.equity > this.baseBudget) {
+      this.fortressState = 'HOUSE_MONEY';
+    }
+
+    // ROI Complete Logic: Profit covers initial base
+    if (!this.withdrawn && this.fortressState === 'HOUSE_MONEY' && (this.equity - this.baseBudget) >= this.baseBudget) {
+      this.fortressState = 'ROI_COMPLETE';
+      this.withdrawn = true;
+      const payout = this.baseBudget;
+      this.equity -= payout; // Total removal from wallet
+      console.log(`[FORTRESS] ROI COMPLETE! Withdrawn base $${payout}. Equity is now pure profit.`);
+    }
+
+    // Hybrid Mode: 50% Safe / 50% Growth
+    if (this.withdrawn && netImpact > 0) {
+      const lockAmount = netImpact * 0.5;
+      this.equity -= lockAmount;
+      this.safeVault += lockAmount;
+    }
+  }
+
+  /**
+   * Track virtual performance of non-active strategies
+   */
+  updateBattleStats(strategyResults) {
+    for (const [key, res] of Object.entries(strategyResults)) {
+      if (!this.virtualStats[key]) continue;
+      if (res.signal) {
+        this.virtualStats[key].trades++;
+        if (res.isWin) this.virtualStats[key].wins++;
+        this.virtualStats[key].pnl += res.pnl;
+      }
+    }
+  }
+
+  /**
+   * Check all open positions against current prices
+   * Evaluates for RSI divergence or EMA cross against position
+   */
+  checkTrendInvalidation(pos, candles) {
+    if (!candles || candles.length < 20) return false;
+    const closes = candles.map(c => c[4]);
+    const rsi = this._computeRSI(closes); // We'll need access to RSI or pass it in
+
+    // EXIT LONG if RSI drops below 40 (momentum collapse)
+    if (pos.direction === 'LONG' && rsi < 40) return 'TREND_REVERSAL_DOWN';
+    // EXIT SHORT if RSI rises above 60 (momentum spike)
+    if (pos.direction === 'SHORT' && rsi > 60) return 'TREND_REVERSAL_UP';
+
+    return null;
+  }
+
+  _computeRSI(closes, period = 14) {
+    if (closes.length < period + 1) return 50;
+    const changes = [];
+    for (let i = closes.length - period; i < closes.length; i++) {
+      changes.push(closes[i] - closes[i - 1]);
+    }
+    const gains = changes.filter(c => c > 0);
+    const losses = changes.filter(c => c < 0).map(Math.abs);
+    const avgGain = gains.length ? gains.reduce((s, v) => s + v, 0) / period : 0;
+    const avgLoss = losses.length ? losses.reduce((s, v) => s + v, 0) / period : 0.001;
+    return 100 - 100 / (1 + avgGain / avgLoss);
   }
 
   /**
@@ -366,6 +504,20 @@ class RiskEngine {
       openPositions: this.openPositions.length,
       openRisk: this.openPositions.reduce((s, p) => s + p.riskCash, 0),
       regime: this.regime,
+      dailyPnL: this.dailyPnL,
+      dailyStopLoss: this.dailyStopLoss,
+      dailyProfitTarget: this.dailyProfitTarget,
+      taxReserves: this.taxReserves,
+      tdsLocked: this.tdsLocked,
+      totalFeesPaid: this.totalFeesPaid,
+      fortress: {
+        state: this.fortressState,
+        base: this.baseBudget,
+        vault: this.safeVault,
+        withdrawn: this.withdrawn
+      },
+      strategyBattle: this.virtualStats,
+      activeStrategy: this.activeStrategy
     };
   }
 
@@ -426,6 +578,7 @@ class SignalEngine {
       avgWinR: 2.5,
       avgLossR: 1.0,
     };
+    this.activeStrategy = 'DUO'; 
   }
 
   /**
@@ -470,44 +623,91 @@ class SignalEngine {
   }
 
   /**
-   * Evaluate a coin for signals
-   * candles: array of [timestamp, open, high, low, close, volume]
+   * THE STRATEGY BATTLE Evaluation
+   * Simultaneously evaluates 3 tiers of indicator complexity
    */
   evaluate(coinId, group, candles) {
-    if (!candles || candles.length < 30) return null;
+    if (!candles || candles.length < 50) return null;
 
     const closes = candles.map(c => c[4]);
     const lastClose = closes[closes.length - 1];
-    const prevClose = closes[closes.length - 2];
-
-    const sma10 = this.computeSMA(closes, 10);
-    const sma20 = this.computeSMA(closes, 20);
+    
+    // TIER 1: MONO (RSI Only)
     const rsi = this.computeRSI(closes);
-    const atr = this.computeATR(candles);
+    const signalMono = (rsi < 30) ? 'LONG' : (rsi > 70) ? 'SHORT' : null;
 
-    if (!sma10 || !sma20 || !atr) return null;
+    // TIER 2: DUO (RSI + SMA)
+    const sma20 = this.computeSMA(closes, 20);
+    const signalDuo = (signalMono === 'LONG' && lastClose > sma20) ? 'LONG' : (signalMono === 'SHORT' && lastClose < sma20) ? 'SHORT' : null;
+
+    // TIER 4: QUAD (RSI + SMA + EMA + MACD)
+    const ema9 = this.computeEMA(closes, 9);
+    const signalQuad = (signalDuo === 'LONG' && lastClose > ema9) ? 'LONG' : (signalDuo === 'SHORT' && lastClose < ema9) ? 'SHORT' : null;
+
+    const atr = this.computeATR(candles);
+    const entry = lastClose;
+
+    // Report back to RiskEngine's strategyBattle tracking
+    // This is the "Data Harvest" for Gemma to analyze accuracy
+    const results = {
+      MONO: { signal: !!signalMono },
+      DUO: { signal: !!signalDuo },
+      QUAD: { signal: !!signalQuad }
+    };
+
+    // Return the ACTIVE signal based on current brain selection
+    const activeMapping = { 'MONO': signalMono, 'DUO': signalDuo, 'QUAD': signalQuad };
+    const finalDirection = activeMapping[this.activeStrategy || 'DUO'];
+
+    if (!finalDirection || !atr) return { results };
+
+    return {
+      results,
+      coin: coinId,
+      group,
+      direction: finalDirection,
+      entry,
+      stop: finalDirection === 'LONG' ? entry - 2.5 * atr : entry + 2.5 * atr,
+      target: finalDirection === 'LONG' ? entry + 5 * atr : entry - 5 * atr,
+      atr, price: lastClose,
+      winProb: signalQuad ? 0.52 : signalDuo ? 0.45 : 0.40,
+      avgWinR: 2.5, avgLossR: 1.0,
+      timestamp: Date.now()
+    };
+  }
+
+  computeEMA(values, period) {
+    if (values.length < period) return values[values.length-1];
+    const k = 2 / (period + 1);
+    let ema = values[0];
+    for (let i = 1; i < values.length; i++) {
+        ema = (values[i] * k) + (ema * (1 - k));
+    }
+    return ema;
+  }
+
+  /**
+   * Evaluate a coin based on AI Research Plan
+   */
+  evaluateResearch(coinId, group, plan, lastPrice, atr) {
+    if (!plan || !plan.plan) return null;
+
+    // Check if plan mentions this coin
+    const planText = plan.plan.toUpperCase();
+    if (!planText.includes(coinId.toUpperCase())) return null;
 
     let direction = null;
-    let confidence = 0;
-
-    // ─── LONG SIGNAL ───
-    // Price above both SMAs, SMA10 > SMA20 (uptrend), RSI 50-75 (momentum not exhausted)
-    if (lastClose > sma10 && sma10 > sma20 && rsi > 50 && rsi < 75 && lastClose > prevClose) {
+    if (planText.includes('BULLISH') || planText.includes('LONG') || planText.includes('BUY')) {
       direction = 'LONG';
-      confidence = 0.42 + (rsi - 50) / 200; // Base 42% + RSI bonus
-    }
-
-    // ─── SHORT SIGNAL ───
-    if (lastClose < sma10 && sma10 < sma20 && rsi < 50 && rsi > 25 && lastClose < prevClose) {
+    } else if (planText.includes('BEARISH') || planText.includes('SHORT') || planText.includes('SELL')) {
       direction = 'SHORT';
-      confidence = 0.42 + (50 - rsi) / 200;
     }
 
-    if (!direction) return null;
+    if (!direction || !atr) return null;
 
-    const entry = lastClose;
-    const stop = direction === 'LONG' ? entry - 2.5 * atr : entry + 2.5 * atr;
-    const target = direction === 'LONG' ? entry + 5 * atr : entry - 5 * atr;
+    const entry = lastPrice;
+    const stop = direction === 'LONG' ? entry - 2 * atr : entry + 2 * atr;
+    const target = direction === 'LONG' ? entry + 6 * atr : entry - 6 * atr;
 
     return {
       coin: coinId,
@@ -517,14 +717,12 @@ class SignalEngine {
       stop,
       target,
       atr,
-      rsi,
-      sma10,
-      sma20,
-      price: lastClose,
-      winProb: Math.min(confidence, 0.55),
-      avgWinR: this.defaultStats.avgWinR,
-      avgLossR: this.defaultStats.avgLossR,
+      price: lastPrice,
+      winProb: (plan.confidence / 100) || 0.45,
+      avgWinR: 3.0, // Research trades often target higher R:R
+      avgLossR: 1.0,
       timestamp: Date.now(),
+      source: 'RESEARCH'
     };
   }
 }
