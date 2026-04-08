@@ -190,12 +190,12 @@ class DataStore {
   saveTrainingPair(pair) {
     const fs = require('fs');
     const path = require('path');
-    const filePath = path.join(this.baseDir, 'dataset_10k.jsonl');
+    const filePath = path.join(this.dir, 'dataset_10k.jsonl');
     const line = JSON.stringify(pair) + '\n';
     fs.appendFileSync(filePath, line);
     
     // Track stats
-    const statsPath = path.join(this.baseDir, 'dataset_stats.json');
+    const statsPath = path.join(this.dir, 'dataset_stats.json');
     let stats = { count: 0 };
     try {
       if (fs.existsSync(statsPath)) stats = JSON.parse(fs.readFileSync(statsPath));
@@ -207,7 +207,7 @@ class DataStore {
   getDatasetStats() {
     const fs = require('fs');
     const path = require('path');
-    const statsPath = path.join(this.baseDir, 'dataset_stats.json');
+    const statsPath = path.join(this.dir, 'dataset_stats.json');
     try {
       if (fs.existsSync(statsPath)) return JSON.parse(fs.readFileSync(statsPath));
     } catch (e) {}

@@ -5,6 +5,9 @@ class AIEngine {
     this.db = dataStore;
     this.currentSentiment = {}; // { coinId: { score: 0.5, lastUpdate: ts, event: '...' } }
     this.manualEvents = [];
+    // Dedupe cache for training pairs: key -> last timestamp
+    this._harvestSeen = new Map();
+    this._harvestStats = { accepted: 0, rejected: 0, byQuality: { high: 0, medium: 0, low: 0 } };
   }
 
   /**
@@ -62,6 +65,8 @@ class AIEngine {
       { text: "Rumor: Major financial institution to buy BTC", score: 0.9, impact: ['BTC'] },
     ];
 
+    // Gated: only runs when explicitly enabled. Synthetic sentiment pollutes training data.
+    if (process.env.ENABLE_SIMULATED_ALPHA !== 'true') return;
     if (Math.random() < 0.1) {
       const trigger = triggers[Math.floor(Math.random() * triggers.length)];
       trigger.impact.forEach(coinId => {
@@ -125,22 +130,37 @@ class AIEngine {
    * THE BRAIN: Determine the best strategy (MONO, DUO, QUAD) 
    * based on virtual battle results from RiskEngine
    */
-  determineBestStrategy(strategyBattle) {
-    if (!strategyBattle) return 'DUO';
-    
-    let best = 'DUO';
-    let maxWinRate = -1;
+  determineBestStrategy(strategyBattle, currentActive = 'DUO') {
+    if (!strategyBattle) return currentActive;
+
+    // Wilson score lower bound (95%) — robust small-sample confidence.
+    const wilsonLower = (wins, n, z = 1.96) => {
+      if (n === 0) return 0;
+      const p = wins / n;
+      const denom = 1 + (z * z) / n;
+      const center = p + (z * z) / (2 * n);
+      const margin = z * Math.sqrt((p * (1 - p) + (z * z) / (4 * n)) / n);
+      return (center - margin) / denom;
+    };
+
+    const MIN_TRADES = 20;
+    const SWITCH_THRESHOLD = 0.45; // Wilson lower bound must exceed this to switch
+
+    let best = currentActive;
+    let bestLower = -1;
+    const report = {};
 
     for (const [key, stats] of Object.entries(strategyBattle)) {
-      if (stats.trades < 5) continue; // Minimum sample size for significance
-      const winRate = stats.wins / stats.trades;
-      if (winRate > maxWinRate) {
-        maxWinRate = winRate;
-        best = key;
+      const lb = stats.trades >= MIN_TRADES ? wilsonLower(stats.wins, stats.trades) : 0;
+      report[key] = { trades: stats.trades, wins: stats.wins, wilsonLB: +lb.toFixed(3) };
+      if (stats.trades < MIN_TRADES) continue;
+      if (lb > bestLower) {
+        bestLower = lb;
+        if (lb > SWITCH_THRESHOLD) best = key;
       }
     }
-    
-    console.log(`[AI-BRAIN] Switching to Most Authentic Strategy: ${best} (Win Rate: ${(maxWinRate*100).toFixed(1)}%)`);
+
+    console.log(`[AI-BRAIN] Strategy gate (min ${MIN_TRADES} trades, Wilson LB > ${SWITCH_THRESHOLD}):`, report, `→ active=${best}`);
     return best;
   }
 
@@ -151,7 +171,8 @@ class AIEngine {
   async automatedFuturePlanner(trades, coins, candlesMap) {
     const yesterdayLog = await this.verifyLatestPlan(trades, candlesMap);
     const news = await this.fetchGeopoliticalNews();
-    const snapshots = this.db.getSnapshots(5); // Get latest market volatility snapshots (Missed Opportunities)
+    // Rank snapshots by informativeness rather than recency.
+    const snapshots = this.getRankedSnapshots(5);
 
     const best = trades.filter(t => t.pnl > 0).sort((a,b) => b.pnl - a.pnl).slice(0, 3);
     const worst = trades.filter(t => t.pnl < 0).sort((a,b) => a.pnl - b.pnl).slice(0, 3);
@@ -201,23 +222,92 @@ Format your output as a JSON object: { "reasoning": "...", "plan": "...", "advic
   }
 
   /**
-   * THE 10K HARVESTER
-   * Converts raw market interaction into a "Training Pair" for local fine-tuning
+   * THE 10K HARVESTER — now with advanced filtration + quality tiers.
+   * Discards bullshit data (synthetic, insignificant, duplicates, unverifiable).
+   * Quality tiers:
+   *   high   — closed real trade, |R| >= 2, non-synthetic sentiment
+   *   medium — closed real trade, |R| >= 1
+   *   low    — everything else (stored but EXCLUDED from fine-tune export)
    */
   harvestTrainingData(coinId, outcome, trade) {
-    const sentiment = this.currentSentiment[coinId] || { score: 0, text: 'Neutral / System Data' };
+    const sentiment = this.currentSentiment[coinId] || { score: 0, text: 'Neutral / System Data', source: 'System' };
+    const pctOrPnl = typeof trade.pnl === 'number' ? trade.pnl : 0;
+    const isRealTrade = trade.reason && trade.reason !== 'volatility_spike' && trade.reason !== 'ai_verification';
+    const isSynthetic = sentiment.source === 'X-Simulated';
+
+    // ─── FILTER 1: Reject synthetic sentiment pairs entirely ───
+    if (isSynthetic && !isRealTrade) {
+      this._harvestStats.rejected++;
+      return { accepted: false, reason: 'synthetic_sentiment' };
+    }
+
+    // ─── FILTER 2: Reject insignificant volatility spikes (<2%) ───
+    if (trade.reason === 'volatility_spike' && Math.abs(pctOrPnl) < 2.0) {
+      this._harvestStats.rejected++;
+      return { accepted: false, reason: 'insignificant_move' };
+    }
+
+    // ─── FILTER 3: Dedupe (same coin + sentiment text within 10 min) ───
+    const dedupeKey = `${coinId}|${sentiment.text}|${trade.direction || ''}`;
+    const lastSeen = this._harvestSeen.get(dedupeKey) || 0;
+    if (Date.now() - lastSeen < 10 * 60 * 1000) {
+      this._harvestStats.rejected++;
+      return { accepted: false, reason: 'duplicate_window' };
+    }
+    this._harvestSeen.set(dedupeKey, Date.now());
+    // Trim dedupe cache
+    if (this._harvestSeen.size > 500) {
+      const cutoff = Date.now() - 60 * 60 * 1000;
+      for (const [k, v] of this._harvestSeen) if (v < cutoff) this._harvestSeen.delete(k);
+    }
+
+    // ─── QUALITY TIER ───
+    const absR = Math.abs(trade.rResult || 0);
+    let quality = 'low';
+    if (isRealTrade && absR >= 2 && !isSynthetic) quality = 'high';
+    else if (isRealTrade && absR >= 1) quality = 'medium';
+
     const pair = {
-      instruction: `Analyze the market reaction to geopolitical sentiment and evaluate the trading decision.`,
-      input: `Sentiment: "${sentiment.text}" (Impact Score: ${sentiment.score}). Action: ${trade.direction} on ${coinId}.`,
-      output: `Result: ${outcome}. PnL: ${trade.pnl > 0 ? '+' : ''}${trade.pnl.toFixed(2)}. This confirms that the sentiment was ${outcome === 'SUCCESS' || outcome === 'BOUNCE' ? 'accurately' : 'incorrectly'} priced by the bot's current logic.`,
+      instruction: `Analyze the market reaction to sentiment and evaluate the trading decision.`,
+      input: `Sentiment: "${sentiment.text}" (Impact: ${sentiment.score}, Source: ${sentiment.source}). Action: ${trade.direction} on ${coinId}.`,
+      output: `Result: ${outcome}. PnL: ${pctOrPnl > 0 ? '+' : ''}${pctOrPnl.toFixed(2)}. R: ${(trade.rResult || 0).toFixed(2)}. Sentiment was ${outcome === 'SUCCESS' || outcome === 'BOUNCE' ? 'accurately' : 'incorrectly'} priced.`,
       metadata: {
         coin: coinId,
         type: trade.reason,
+        quality,
+        rResult: trade.rResult || 0,
         ts: Date.now()
       }
     };
+
     this.db.saveTrainingPair(pair);
-    console.log(`[HARVESTER] Captured 1 event for 10k dataset. Outcome: ${outcome}`);
+    this._harvestStats.accepted++;
+    this._harvestStats.byQuality[quality]++;
+    console.log(`[HARVESTER] accepted=${this._harvestStats.accepted} rejected=${this._harvestStats.rejected} | tier=${quality} | ${coinId}/${outcome}`);
+    return { accepted: true, quality };
+  }
+
+  getHarvestStats() {
+    return this._harvestStats;
+  }
+
+  /**
+   * RANKED SNAPSHOTS — prioritize by |pctChange| × recency × sentiment weight.
+   * Surfaces the most informative "missed opportunities" instead of just newest.
+   */
+  getRankedSnapshots(limit = 5) {
+    const raw = this.db.getSnapshots(100);
+    const now = Date.now();
+    const scored = raw.map(s => {
+      const pct = Math.abs(s.data?.pctChange || 0);
+      const ageMin = Math.max(1, (now - (s.timestamp || now)) / 60000);
+      const recency = 1 / Math.log(1 + ageMin); // decays slowly
+      const sentWeight = 1 + Math.abs(s.data?.sentimentScore || 0);
+      const rank = pct * recency * sentWeight;
+      return { ...s, rank };
+    });
+    scored.sort((a, b) => b.rank - a.rank);
+    return scored.slice(0, limit);
   }
 }
 

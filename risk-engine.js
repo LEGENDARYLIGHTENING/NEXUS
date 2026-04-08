@@ -341,6 +341,8 @@ class RiskEngine {
       this.withdrawn = true;
       const payout = this.baseBudget;
       this.equity -= payout; // Total removal from wallet
+      // Capital withdrawal is not a loss — shift peakEquity down so DD math stays honest
+      this.peakEquity = Math.max(this.equity, this.peakEquity - payout);
       console.log(`[FORTRESS] ROI COMPLETE! Withdrawn base $${payout}. Equity is now pure profit.`);
     }
 
@@ -349,6 +351,8 @@ class RiskEngine {
       const lockAmount = netImpact * 0.5;
       this.equity -= lockAmount;
       this.safeVault += lockAmount;
+      // Vault lock is capital relocation, not drawdown — keep peakEquity consistent
+      this.peakEquity = Math.max(this.equity, this.peakEquity - lockAmount);
     }
   }
 
@@ -578,7 +582,87 @@ class SignalEngine {
       avgWinR: 2.5,
       avgLossR: 1.0,
     };
-    this.activeStrategy = 'DUO'; 
+    this.activeStrategy = 'DUO';
+    this.minQualityScore = 55; // Reject anything below this
+    this.currentSentiment = {}; // injected by server each tick
+  }
+
+  /**
+   * SIGNAL QUALITY SCORE (0–100) — advanced filtration / ranking.
+   * Combines: trend alignment, momentum strength, volatility fitness,
+   * volume confirmation, structure alignment, sentiment support.
+   */
+  scoreSignal(direction, candles, sentiment) {
+    if (!candles || candles.length < 50) return 0;
+    const closes = candles.map(c => c[4]);
+    const highs  = candles.map(c => c[2]);
+    const lows   = candles.map(c => c[3]);
+    const vols   = candles.map(c => c[5]);
+    const last   = closes[closes.length - 1];
+    const isLong = direction === 'LONG';
+
+    // 1. Trend alignment (EMA50 & EMA200 agree) — 25 pts
+    const ema50  = this.computeEMA(closes, 50);
+    const ema200 = this.computeEMA(closes, Math.min(200, closes.length - 1));
+    let trendPts = 0;
+    if (isLong) {
+      if (last > ema50)  trendPts += 12.5;
+      if (ema50 > ema200) trendPts += 12.5;
+    } else {
+      if (last < ema50)  trendPts += 12.5;
+      if (ema50 < ema200) trendPts += 12.5;
+    }
+
+    // 2. Momentum strength from RSI (distance from 50) — 20 pts
+    const rsi = this.computeRSI(closes);
+    const momentumAligned = isLong ? rsi > 50 : rsi < 50;
+    const momPts = momentumAligned ? Math.min(20, (Math.abs(rsi - 50) / 20) * 20) : 0;
+
+    // 3. Volatility fitness: ATR% in [0.5%, 4%] sweet spot — 15 pts
+    const atr = this.computeATR(candles) || 0;
+    const atrPct = (atr / last) * 100;
+    let volFitPts = 0;
+    if (atrPct >= 0.5 && atrPct <= 4) volFitPts = 15;
+    else if (atrPct > 4 && atrPct <= 6) volFitPts = 8;
+    else if (atrPct >= 0.3 && atrPct < 0.5) volFitPts = 8;
+
+    // 4. Volume confirmation: last bar vol > 1.5× 20-bar mean — 15 pts
+    const recentVols = vols.slice(-20);
+    const meanVol = recentVols.reduce((s, v) => s + v, 0) / recentVols.length;
+    const lastVol = vols[vols.length - 1];
+    const volPts = lastVol > 1.5 * meanVol ? 15 : lastVol > meanVol ? 7 : 0;
+
+    // 5. Structure alignment: HH/HL (long) or LH/LL (short) in last 5 bars — 15 pts
+    const recentHighs = highs.slice(-5);
+    const recentLows  = lows.slice(-5);
+    const hh = recentHighs[4] > recentHighs[0];
+    const hl = recentLows[4]  > recentLows[0];
+    const lh = recentHighs[4] < recentHighs[0];
+    const ll = recentLows[4]  < recentLows[0];
+    const structPts = isLong ? (hh && hl ? 15 : hh || hl ? 7 : 0)
+                             : (lh && ll ? 15 : lh || ll ? 7 : 0);
+
+    // 6. Sentiment support — 10 pts
+    let sentPts = 5; // neutral default
+    if (sentiment && typeof sentiment.score === 'number') {
+      const aligned = isLong ? sentiment.score > 0.2 : sentiment.score < -0.2;
+      const opposed = isLong ? sentiment.score < -0.2 : sentiment.score > 0.2;
+      if (aligned) sentPts = 10;
+      else if (opposed) sentPts = 0;
+    }
+
+    const total = trendPts + momPts + volFitPts + volPts + structPts + sentPts;
+    return {
+      total: Math.round(total),
+      breakdown: {
+        trend: +trendPts.toFixed(1),
+        momentum: +momPts.toFixed(1),
+        volatility: +volFitPts.toFixed(1),
+        volume: +volPts.toFixed(1),
+        structure: +structPts.toFixed(1),
+        sentiment: +sentPts.toFixed(1)
+      }
+    };
   }
 
   /**
@@ -631,18 +715,21 @@ class SignalEngine {
 
     const closes = candles.map(c => c[4]);
     const lastClose = closes[closes.length - 1];
-    
-    // TIER 1: MONO (RSI Only)
+
+    // TIER 1: MONO (RSI momentum — trend-following, not reversal)
+    // LONG when RSI breaks above 55 (momentum up), SHORT when below 45 (momentum down).
     const rsi = this.computeRSI(closes);
-    const signalMono = (rsi < 30) ? 'LONG' : (rsi > 70) ? 'SHORT' : null;
+    const signalMono = (rsi > 55) ? 'LONG' : (rsi < 45) ? 'SHORT' : null;
 
-    // TIER 2: DUO (RSI + SMA)
+    // TIER 2: DUO (RSI + SMA trend filter)
     const sma20 = this.computeSMA(closes, 20);
-    const signalDuo = (signalMono === 'LONG' && lastClose > sma20) ? 'LONG' : (signalMono === 'SHORT' && lastClose < sma20) ? 'SHORT' : null;
+    const signalDuo = (signalMono === 'LONG' && lastClose > sma20) ? 'LONG'
+                    : (signalMono === 'SHORT' && lastClose < sma20) ? 'SHORT' : null;
 
-    // TIER 4: QUAD (RSI + SMA + EMA + MACD)
+    // TIER 3: QUAD (RSI + SMA + EMA9 fast-trend confirmation)
     const ema9 = this.computeEMA(closes, 9);
-    const signalQuad = (signalDuo === 'LONG' && lastClose > ema9) ? 'LONG' : (signalDuo === 'SHORT' && lastClose < ema9) ? 'SHORT' : null;
+    const signalQuad = (signalDuo === 'LONG' && lastClose > ema9) ? 'LONG'
+                     : (signalDuo === 'SHORT' && lastClose < ema9) ? 'SHORT' : null;
 
     const atr = this.computeATR(candles);
     const entry = lastClose;
@@ -661,6 +748,24 @@ class SignalEngine {
 
     if (!finalDirection || !atr) return { results };
 
+    // ─── SIGNAL QUALITY SCORE GATE ───
+    const sentiment = this.currentSentiment[coinId];
+    const quality = this.scoreSignal(finalDirection, candles, sentiment);
+    if (quality.total < this.minQualityScore) {
+      return {
+        results,
+        rejected: true,
+        rejectReason: `quality_score ${quality.total} < ${this.minQualityScore}`,
+        qualityScore: quality.total,
+        qualityBreakdown: quality.breakdown
+      };
+    }
+
+    // Confidence scales with quality (used as winProb floor)
+    const baseWin = signalQuad ? 0.52 : signalDuo ? 0.45 : 0.40;
+    const qualityBoost = ((quality.total - this.minQualityScore) / 100) * 0.15;
+    const winProb = Math.min(0.70, baseWin + Math.max(0, qualityBoost));
+
     return {
       results,
       coin: coinId,
@@ -670,8 +775,10 @@ class SignalEngine {
       stop: finalDirection === 'LONG' ? entry - 2.5 * atr : entry + 2.5 * atr,
       target: finalDirection === 'LONG' ? entry + 5 * atr : entry - 5 * atr,
       atr, price: lastClose,
-      winProb: signalQuad ? 0.52 : signalDuo ? 0.45 : 0.40,
+      winProb,
       avgWinR: 2.5, avgLossR: 1.0,
+      qualityScore: quality.total,
+      qualityBreakdown: quality.breakdown,
       timestamp: Date.now()
     };
   }

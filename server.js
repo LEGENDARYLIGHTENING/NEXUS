@@ -13,7 +13,7 @@ const AIEngine = require('./ai-engine');
 
 // ─── CONFIG ───
 const PORT = process.env.PORT || 3000;
-const BINANCE_WS = 'wss://stream.binance.com:9443/ws';
+const BINANCE_WS = 'wss://stream.binance.com:9443/stream';
 const BINANCE_REST = 'https://api.binance.com/api/v3';
 
 const COINS = [
@@ -110,7 +110,7 @@ async function initCandleCache() {
  */
 function connectBinanceWS() {
   const streams = COINS.map(c => `${c.symbol.toLowerCase()}@kline_1h`).join('/');
-  const wsUrl = `${BINANCE_WS}/${streams}`;
+  const wsUrl = `${BINANCE_WS}?streams=${streams}`;
 
   try {
     wsConnection = new WebSocket(wsUrl);
@@ -121,7 +121,9 @@ function connectBinanceWS() {
 
     wsConnection.on('message', (data) => {
       try {
-        const msg = JSON.parse(data);
+        const raw = JSON.parse(data);
+        // Combined-stream payload wraps the event as { stream, data }
+        const msg = raw.data || raw;
         if (msg.e === 'kline') {
           const k = msg.k;
           const coin = COINS.find(c => c.symbol === k.s);
@@ -184,11 +186,12 @@ function botTick() {
 
   // ─── 1. Update Market Data ───
   riskEngine.candleCache = candleCache; // Pass cache for Trend-Shield
+  signalEngine.currentSentiment = aiEngine.currentSentiment; // feed quality-score sentiment component
 
   // ─── AI: Strategy Optimization ───
   // Gemma determines the most "Authentic" strategy based on virtual battle stats
   const performance = riskEngine.getPerformance();
-  const bestStrategy = aiEngine.determineBestStrategy(performance.strategyBattle);
+  const bestStrategy = aiEngine.determineBestStrategy(performance.strategyBattle, riskEngine.activeStrategy);
   signalEngine.activeStrategy = bestStrategy;
   riskEngine.activeStrategy = bestStrategy;
 
@@ -244,6 +247,11 @@ function botTick() {
         riskEngine.updateBattleStats(result.results);
     }
 
+    if (result.rejected) {
+      db.saveSignal({ coin: coin.id, group: coin.group, timestamp: Date.now(), qualityScore: result.qualityScore }, false, result.rejectReason);
+      continue;
+    }
+
     const signal = result.direction ? result : null;
     if (!signal) continue;
 
@@ -256,8 +264,8 @@ function botTick() {
         db.saveTrade(pos);
         db.saveSignal(signal, true);
         addLog(
-          `✅ [TECHNICAL] ${pos.direction} ${pos.coin} | Entry: $${pos.entry.toFixed(2)} | ` +
-          `Stop: $${pos.stop.toFixed(2)} | Target: $${pos.target.toFixed(2)}`,
+          `✅ [TECHNICAL] ${pos.direction} ${pos.coin} | Q:${signal.qualityScore} | ` +
+          `Entry: $${pos.entry.toFixed(2)} | Stop: $${pos.stop.toFixed(2)} | Target: $${pos.target.toFixed(2)}`,
           'success'
         );
       }
