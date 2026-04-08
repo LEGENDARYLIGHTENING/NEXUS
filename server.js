@@ -174,6 +174,15 @@ function connectBinanceWS() {
 // ═══════════════════════════════════════════════════════════════
 
 function botTick() {
+  try {
+    return _botTickInner();
+  } catch (err) {
+    addLog(`botTick crashed: ${err.message}`, 'error');
+    console.error(err);
+  }
+}
+
+function _botTickInner() {
   if (!botRunning) return;
 
   // ─── 0. Daily Reset ───
@@ -203,10 +212,12 @@ function botTick() {
   for (const trade of closed) {
     db.saveTrade(trade);
     const emoji = trade.pnl > 0 ? '🟢' : '🔴';
+    const r = Number(trade.rResult) || 0;
+    const pnl = Number(trade.pnl) || 0;
     addLog(
-      `${emoji} ${trade.reason.toUpperCase()} ${trade.coin} ${trade.direction} | ` +
-      `${trade.pnl > 0 ? '+' : ''}$${trade.pnl.toFixed(0)} (${trade.rResult > 0 ? '+' : ''}${trade.rResult.toFixed(1)}R)`,
-      trade.pnl > 0 ? 'success' : 'error'
+      `${emoji} ${(trade.reason || '?').toUpperCase()} ${trade.coin} ${trade.direction} | ` +
+      `${pnl > 0 ? '+' : ''}$${pnl.toFixed(0)} (${r > 0 ? '+' : ''}${r.toFixed(1)}R)`,
+      pnl > 0 ? 'success' : 'error'
     );
   }
 

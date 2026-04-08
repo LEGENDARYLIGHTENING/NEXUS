@@ -286,6 +286,7 @@ class RiskEngine {
           exit: exitPrice,
           exitPrice: price,
           pnl,
+          rResult,
           netPnl: netProfitPerTrade,
           fees: totalTradeFee,
           taxEstimate: tax,
