@@ -254,8 +254,16 @@ function _botTickInner() {
   const aiParams = aiEngine.getCurrentRiskParams();
   if (aiEngine.lastPlan && aiEngine.lastPlan.confidence_overall > 0) {
     riskEngine.kellyFraction = aiParams.kelly_fraction;
-    riskEngine.perTradeRiskMax = aiParams.per_trade_risk_pct / 100;
-    riskEngine.portRiskMax = aiParams.portfolio_risk_cap_pct / 100;
+    
+    // Scale decimal formats (e.g. 0.02) to percentage format (e.g. 2) if necessary
+    let perTrade = aiParams.per_trade_risk_pct;
+    if (perTrade < 0.2) perTrade *= 100;
+    riskEngine.perTradeRiskMax = perTrade / 100;
+
+    let portRisk = aiParams.portfolio_risk_cap_pct;
+    if (portRisk < 0.6) portRisk *= 100;
+    riskEngine.portRiskMax = portRisk / 100;
+
     riskEngine.minRR = aiParams.min_rr;
   }
 

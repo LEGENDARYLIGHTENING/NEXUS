@@ -143,7 +143,7 @@ REQUIRED OUTPUT — respond ONLY with this exact JSON structure:
 
 // ───────────────────────────────────────────────────────────────
 // GEMMA 4 PROMPT — QUANT & STRATEGY ANALYST
-// Model: gemma-3-4b-it (Google AI Studio free)
+// Model: gemma-4-31b-it (Google AI Studio free)
 // Task: Read trade stats + risk state → output strategy selection + position guidance
 // ───────────────────────────────────────────────────────────────
 function buildGemmaPrompt(tradeStats, riskState, candleSummary, openPositions) {
@@ -332,7 +332,7 @@ class AIEngine {
     this.groqApiKey = config.groqApiKey || process.env.GROQ_API_KEY;
     this.gemmaApiKey = config.gemmaApiKey || process.env.GEMMA_API_KEY; // Google AI Studio
     this.groqModel = config.groqModel || 'llama-3.3-70b-versatile';
-    this.gemmaModel = config.gemmaModel || 'gemma-3-4b-it';
+    this.gemmaModel = config.gemmaModel || 'gemma-4-31b-it';
     this.lastPlan = null;
     this.lastPlanAt = null;
     this.planHistory = [];
