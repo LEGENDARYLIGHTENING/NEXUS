@@ -1,5 +1,6 @@
 // ═══════════════════════════════════════════════════════════════
-// NEXUS OBSERVATORY — Main Server
+// NEXUS OBSERVATORY v2.0 — Main Server
+// Hybrid AI Brain: Groq (Macro) + Gemma 4 (Quant)
 // ═══════════════════════════════════════════════════════════════
 require('dotenv').config();
 
@@ -9,7 +10,7 @@ const WebSocket = require('ws');
 const path = require('path');
 const { RiskEngine, SignalEngine } = require('./risk-engine');
 const DataStore = require('./data-store');
-const AIEngine = require('./ai-engine');
+const { AIEngine, buildCandleSummary, fetchHeadlines } = require('./ai-engine');
 
 // ─── CONFIG ───
 const PORT = process.env.PORT || 3000;
@@ -36,13 +37,59 @@ app.use(express.static(path.join(__dirname, 'public')));
 const db = new DataStore(path.join(__dirname, 'data'));
 const riskEngine = new RiskEngine();
 const signalEngine = new SignalEngine();
-const aiEngine = new AIEngine(db);
+const aiEngine = new AIEngine();
 
 // ─── RESTORE STATE ───
 const savedState = db.getState('risk_engine');
 if (savedState) {
   riskEngine.importState(savedState);
   console.log(`[NEXUS] Restored state: equity=$${riskEngine.equity.toFixed(0)}, ${riskEngine.tradeHistory.length} trades`);
+}
+const savedAI = db.getState('ai_engine');
+if (savedAI) {
+  aiEngine.importState(savedAI);
+  console.log(`[NEXUS] Restored AI state: strategy=${aiEngine.getCurrentStrategy()}, regime=${aiEngine.getCurrentRegime()}`);
+}
+
+// ─── SENTIMENT TRACKER (server-managed, feeds signal quality scorer) ───
+let currentSentiment = {};
+function injectSentiment(coinId, score, text, source = 'User') {
+  currentSentiment[coinId] = { score, text, timestamp: Date.now(), source };
+  db.saveSentiment(coinId, score, text, source);
+}
+
+// ─── TRAINING DATA HARVESTER (10K dataset, moved from old ai-engine) ───
+const _harvestSeen = new Map();
+const _harvestStats = { accepted: 0, rejected: 0, byQuality: { high: 0, medium: 0, low: 0 } };
+
+function harvestTrainingData(coinId, outcome, trade) {
+  const sentiment = currentSentiment[coinId] || { score: 0, text: 'Neutral', source: 'System' };
+  const pctOrPnl = typeof trade.pnl === 'number' ? trade.pnl : 0;
+  const isRealTrade = trade.reason && trade.reason !== 'volatility_spike' && trade.reason !== 'ai_verification';
+  const isSynthetic = sentiment.source === 'X-Simulated';
+  if (isSynthetic && !isRealTrade) { _harvestStats.rejected++; return; }
+  if (trade.reason === 'volatility_spike' && Math.abs(pctOrPnl) < 2.0) { _harvestStats.rejected++; return; }
+  const dedupeKey = `${coinId}|${sentiment.text}|${trade.direction || ''}`;
+  const lastSeen = _harvestSeen.get(dedupeKey) || 0;
+  if (Date.now() - lastSeen < 10 * 60 * 1000) { _harvestStats.rejected++; return; }
+  _harvestSeen.set(dedupeKey, Date.now());
+  if (_harvestSeen.size > 500) {
+    const cutoff = Date.now() - 60 * 60 * 1000;
+    for (const [k, v] of _harvestSeen) if (v < cutoff) _harvestSeen.delete(k);
+  }
+  const absR = Math.abs(trade.rResult || 0);
+  let quality = 'low';
+  if (isRealTrade && absR >= 2 && !isSynthetic) quality = 'high';
+  else if (isRealTrade && absR >= 1) quality = 'medium';
+  const pair = {
+    instruction: 'Analyze the market reaction to sentiment and evaluate the trading decision.',
+    input: `Sentiment: "${sentiment.text}" (Impact: ${sentiment.score}, Source: ${sentiment.source}). Action: ${trade.direction} on ${coinId}.`,
+    output: `Result: ${outcome}. PnL: ${pctOrPnl > 0 ? '+' : ''}${pctOrPnl.toFixed(2)}. R: ${(trade.rResult || 0).toFixed(2)}.`,
+    metadata: { coin: coinId, type: trade.reason, quality, rResult: trade.rResult || 0, ts: Date.now() }
+  };
+  db.saveTrainingPair(pair);
+  _harvestStats.accepted++;
+  _harvestStats.byQuality[quality]++;
 }
 
 // ─── LIVE PRICES ───
@@ -193,21 +240,29 @@ function _botTickInner() {
     addLog('Daily PnL Reset', 'info');
   }
 
-  // ─── 1. Update Market Data ───
-  riskEngine.candleCache = candleCache; // Pass cache for Trend-Shield
-  signalEngine.currentSentiment = aiEngine.currentSentiment; // feed quality-score sentiment component
+  // ─── 1. Apply AI Brain outputs ───
+  riskEngine.candleCache = candleCache;
+  signalEngine.currentSentiment = currentSentiment;
 
-  // ─── AI: Strategy Optimization ───
-  // Gemma determines the most "Authentic" strategy based on virtual battle stats
-  const performance = riskEngine.getPerformance();
-  const bestStrategy = aiEngine.determineBestStrategy(performance.strategyBattle, riskEngine.activeStrategy);
-  signalEngine.activeStrategy = bestStrategy;
-  riskEngine.activeStrategy = bestStrategy;
+  // Strategy + Regime from AI plan (Groq + Gemma hybrid)
+  const strategy = aiEngine.getCurrentStrategy();
+  signalEngine.activeStrategy = strategy;
+  riskEngine.activeStrategy = strategy;
+  riskEngine.regime = aiEngine.getCurrentRegime();
 
-  // ─── AI: Simulated Alpha / Sentiment ───
-  aiEngine.generateSimulatedAlpha(COINS);
+  // Apply AI-recommended risk params (only if plan exists with confidence)
+  const aiParams = aiEngine.getCurrentRiskParams();
+  if (aiEngine.lastPlan && aiEngine.lastPlan.confidence_overall > 0) {
+    riskEngine.kellyFraction = aiParams.kelly_fraction;
+    riskEngine.perTradeRiskMax = aiParams.per_trade_risk_pct / 100;
+    riskEngine.portRiskMax = aiParams.portfolio_risk_cap_pct / 100;
+    riskEngine.minRR = aiParams.min_rr;
+  }
 
-  // ─── 1. Check open positions against live prices ───
+  // AI avoid list
+  const avoidCoins = new Set((aiEngine.lastPlan?.coins_to_avoid_today || []).map(c => c.coin));
+
+  // ─── 2. Check open positions against live prices ───
   const closed = riskEngine.checkPositions(livePrices);
   for (const trade of closed) {
     db.saveTrade(trade);
@@ -219,9 +274,11 @@ function _botTickInner() {
       `${pnl > 0 ? '+' : ''}$${pnl.toFixed(0)} (${r > 0 ? '+' : ''}${r.toFixed(1)}R)`,
       pnl > 0 ? 'success' : 'error'
     );
+    // Harvest training data from closed trades
+    harvestTrainingData(trade.coin, pnl > 0 ? 'SUCCESS' : 'FAILURE', trade);
   }
 
-  // ─── 2. Update trailing stops ───
+  // ─── 3. Update trailing stops ───
   const atrValues = {};
   for (const coin of COINS) {
     const candles = candleCache[coin.id];
@@ -231,19 +288,32 @@ function _botTickInner() {
   }
   riskEngine.updateTrailingStops(livePrices, atrValues);
 
-  // ─── 3. Scan for new signals ───
+  // ─── 4. Scan for new signals ───
   for (const coin of COINS) {
-    // ─── AI: Tag significant price moves ───
+    // Tag significant price moves + harvest volatility data
     const candles = candleCache[coin.id];
     if (candles && candles.length > 2) {
       const prev = candles[candles.length - 2][4];
       const cur = livePrices[coin.id];
-      const pct = (cur - prev) / prev * 100;
-      if (Math.abs(pct) >= 1.5) {
-        aiEngine.tagPriceMove(coin.id, pct, cur);
-        addLog(`[AI] Marked ${coin.id} volatility (${pct.toFixed(1)}%) with current sentiment`, 'info');
+      if (prev > 0) {
+        const pct = (cur - prev) / prev * 100;
+        if (Math.abs(pct) >= 1.5) {
+          db.saveSnapshot(coin.id, {
+            price: cur, pctChange: pct,
+            sentimentScore: (currentSentiment[coin.id] || {}).score || 0,
+            sentimentText: (currentSentiment[coin.id] || {}).text || 'Neutral',
+            timestamp: Date.now()
+          });
+          harvestTrainingData(coin.id, pct > 0 ? 'BOUNCE' : 'DROP', {
+            pnl: pct, direction: pct > 0 ? 'UP' : 'DOWN', reason: 'volatility_spike'
+          });
+          addLog(`[AI] Marked ${coin.id} volatility (${pct.toFixed(1)}%)`, 'info');
+        }
       }
     }
+
+    // Skip AI-flagged avoid coins
+    if (avoidCoins.has(coin.id)) continue;
 
     // Don't open multiple positions on same coin
     if (riskEngine.openPositions.find(p => p.coin === coin.id)) continue;
@@ -253,9 +323,9 @@ function _botTickInner() {
     const result = signalEngine.evaluate(coin.id, coin.group, candles);
     if (!result) continue;
 
-    // Record battle stats for the AI to analyze later
+    // Record battle stats
     if (result.results) {
-        riskEngine.updateBattleStats(result.results);
+      riskEngine.updateBattleStats(result.results);
     }
 
     if (result.rejected) {
@@ -266,7 +336,7 @@ function _botTickInner() {
     const signal = result.direction ? result : null;
     if (!signal) continue;
 
-    // ─── 4. Size through risk engine ───
+    // Size through risk engine
     const sized = riskEngine.sizePosition(signal);
 
     if (sized.approved) {
@@ -286,36 +356,55 @@ function _botTickInner() {
     }
   }
 
-  // ─── 5. Scan for RESEARCH signals (AI Plans) ───
-  const latestPlan = db.getFuturePlans(1)[0];
-  if (latestPlan) {
-    for (const coin of COINS) {
+  // ─── 5. Research signals from AI Plan ───
+  const plan = aiEngine.lastPlan;
+  if (plan && plan.coins_to_watch_today && plan.confidence_overall > 0.3) {
+    for (const watch of plan.coins_to_watch_today) {
+      const coin = COINS.find(c => c.id === watch.coin);
+      if (!coin) continue;
       if (riskEngine.openPositions.some(p => p.coin === coin.id)) continue;
-      
+      if (watch.signal_quality === 'low') continue;
+
+      let direction = null;
+      if (watch.bias === 'long') direction = 'LONG';
+      else if (watch.bias === 'short') direction = 'SHORT';
+      if (!direction) continue;
+
       const candles = candleCache[coin.id];
       const atr = candles ? signalEngine.computeATR(candles) : null;
-      const resSignal = signalEngine.evaluateResearch(coin.id, coin.group, latestPlan, livePrices[coin.id], atr);
-      
-      if (resSignal) {
-        const sized = riskEngine.sizePosition(resSignal);
-        if (sized.approved) {
-          const pos = riskEngine.openPosition(sized);
-          if (pos) {
-            db.saveTrade(pos);
-            db.saveSignal(resSignal, true);
-            addLog(`🚀 [RESEARCH] ${pos.coin} ${pos.direction} (Confidence: ${latestPlan.confidence}%)`, 'success');
-          }
+      const lastPrice = livePrices[coin.id];
+      if (!atr || !lastPrice) continue;
+
+      const resSignal = {
+        coin: coin.id, group: coin.group, direction,
+        entry: lastPrice,
+        stop: direction === 'LONG' ? lastPrice - 2 * atr : lastPrice + 2 * atr,
+        target: direction === 'LONG' ? lastPrice + 6 * atr : lastPrice - 6 * atr,
+        atr, price: lastPrice,
+        winProb: Math.min(0.70, (plan.confidence_overall * 0.6) + 0.2),
+        avgWinR: 3.0, avgLossR: 1.0,
+        timestamp: Date.now(), source: 'RESEARCH'
+      };
+
+      const sized = riskEngine.sizePosition(resSignal);
+      if (sized.approved) {
+        const pos = riskEngine.openPosition(sized);
+        if (pos) {
+          db.saveTrade(pos);
+          db.saveSignal(resSignal, true);
+          addLog(`🚀 [RESEARCH] ${pos.coin} ${pos.direction} (AI: ${(plan.confidence_overall * 100).toFixed(0)}%)`, 'success');
         }
       }
     }
   }
 
-  // ─── 5. Save equity snapshot ───
+  // ─── 6. Save equity snapshot ───
   const perf = riskEngine.getPerformance();
   db.saveEquity(perf.equity, perf.peakEquity, perf.currentDD);
 
-  // ─── 6. Persist state ───
+  // ─── 7. Persist state ───
   db.setState('risk_engine', riskEngine.exportState());
+  db.setState('ai_engine', aiEngine.exportState());
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -403,7 +492,7 @@ app.get('/api/sentiment', (req, res) => {
 app.post('/api/sentiment/inject', (req, res) => {
   const { coin, score, text, source } = req.body;
   if (!coin || score === undefined) return res.status(400).json({ error: 'Missing coin or score' });
-  aiEngine.injectEvent(coin, score, text || 'Manual Entry', source || 'User');
+  injectSentiment(coin, score, text || 'Manual Entry', source || 'User');
   res.json({ status: 'injected' });
 });
 
@@ -411,21 +500,37 @@ app.get('/api/snapshots', (req, res) => {
   res.json(db._snapshots.slice(0, 100));
 });
 
-// ─── AI / FUTURE PLAN ───
+// ─── AI / Hybrid Plan (Groq + Gemma 4) ───
 app.get('/api/ai/plan', (req, res) => {
-  res.json(db.getFuturePlans(1)[0] || null);
+  res.json(aiEngine.lastPlan || null);
 });
 
 app.post('/api/ai/plan', async (req, res) => {
-  const trades = db.getTrades(500);
-  const result = await aiEngine.automatedFuturePlanner(trades, COINS, candleCache);
-  res.json(result);
+  try {
+    const result = await refreshAIPlan();
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/ai/status', (req, res) => {
+  res.json({
+    hasKey: { groq: !!process.env.GROQ_API_KEY, gemma: !!process.env.GEMMA_API_KEY },
+    lastPlanAt: aiEngine.lastPlanAt,
+    needsRefresh: aiEngine.needsRefresh(12),
+    strategy: aiEngine.getCurrentStrategy(),
+    regime: aiEngine.getCurrentRegime(),
+    logs: aiEngine.logs.slice(0, 20),
+    harvestStats: _harvestStats,
+  });
 });
 
 app.get('/api/ai/learning', (req, res) => {
   res.json({
     logs: db.getLearningLogs(50),
-    stats: db.getLearningStats()
+    stats: db.getLearningStats(),
+    harvestStats: _harvestStats,
   });
 });
 
@@ -451,6 +556,7 @@ app.post('/api/bot/stop', (req, res) => {
   if (botInterval) clearInterval(botInterval);
   addLog('⏹ Bot stopped', 'info');
   db.setState('risk_engine', riskEngine.exportState());
+  db.setState('ai_engine', aiEngine.exportState());
   res.json({ status: 'stopped' });
 });
 
@@ -520,17 +626,65 @@ app.get('*', (req, res) => {
 });
 
 // ═══════════════════════════════════════════════════════════════
+// AI PLAN REFRESH
+// ═══════════════════════════════════════════════════════════════
+
+async function refreshAIPlan() {
+  addLog('🧠 Generating AI plan (Groq + Gemma 4)...', 'info');
+  const perf = riskEngine.getPerformance();
+  const headlines = await fetchHeadlines(process.env.NEWS_API_KEY);
+  const result = await aiEngine.generateDailyPlan({
+    headlines,
+    prices: livePrices,
+    performanceSummary: {
+      equity: perf.equity, totalTrades: perf.totalTrades,
+      winRate: perf.winRate, avgR: perf.avgR, sharpe: perf.sharpe,
+      currentDD: perf.currentDD, maxDD: perf.maxDD,
+      regime: perf.regime, activeStrategy: perf.activeStrategy,
+      consecutiveLosses: perf.consecutiveLosses, fortress: perf.fortress,
+    },
+    tradeStats: db.getStats(),
+    riskState: {
+      equity: riskEngine.equity, peakEquity: riskEngine.peakEquity,
+      regime: riskEngine.regime, consecutiveLosses: riskEngine.consecutiveLosses,
+      openPositions: riskEngine.openPositions.length,
+      kellyFraction: riskEngine.kellyFraction,
+      perTradeRiskMax: riskEngine.perTradeRiskMax,
+      portRiskMax: riskEngine.portRiskMax,
+    },
+    candleSummary: buildCandleSummary(candleCache, signalEngine),
+    openPositions: riskEngine.openPositions,
+    currentConfig: {
+      kellyFraction: riskEngine.kellyFraction,
+      perTradeRiskMax: riskEngine.perTradeRiskMax,
+      portRiskMax: riskEngine.portRiskMax,
+      minRR: riskEngine.minRR,
+      regime: riskEngine.regime,
+      activeStrategy: riskEngine.activeStrategy,
+    },
+  });
+  db.saveFuturePlan(result);
+  db.setState('ai_engine', aiEngine.exportState());
+  addLog(`🧠 AI Plan: ${result.final_regime_label} / ${result.final_strategy} (${(result.confidence_overall * 100).toFixed(0)}%)`, 'success');
+  return result;
+}
+
+// ═══════════════════════════════════════════════════════════════
 // STARTUP
 // ═══════════════════════════════════════════════════════════════
 
 async function start() {
   console.log(`
-  ╔══════════════════════════════════════╗
-  ║     ◈ NEXUS OBSERVATORY v1.0        ║
-  ║     Crypto Risk Engine + Dashboard   ║
-  ║     Paper Trading · Real Data        ║
-  ╚══════════════════════════════════════╝
+  ╔══════════════════════════════════════════╗
+  ║     ◈ NEXUS OBSERVATORY v2.0            ║
+  ║     Hybrid AI: Groq + Gemma 4           ║
+  ║     Paper Trading · Real Data           ║
+  ╚══════════════════════════════════════════╝
   `);
+
+  // Check API keys
+  if (!process.env.GROQ_API_KEY) console.warn('  ⚠️  GROQ_API_KEY not set — macro analysis disabled');
+  if (!process.env.GEMMA_API_KEY) console.warn('  ⚠️  GEMMA_API_KEY not set — quant analysis disabled');
 
   // Fetch initial data
   await initCandleCache();
@@ -538,17 +692,21 @@ async function start() {
   // Connect WebSocket for live updates
   connectBinanceWS();
 
-  // AI: Automated Future Planner (Runs every 24 hours)
+  // Generate initial AI plan (non-blocking)
+  if (process.env.GROQ_API_KEY || process.env.GEMMA_API_KEY) {
+    refreshAIPlan().catch(err => addLog(`Initial AI plan failed: ${err.message}`, 'error'));
+  }
+
+  // AI Plan refresh every 12 hours
   setInterval(async () => {
-    const trades = db.getTrades(500);
-    if (trades.length > 0) {
-      await aiEngine.automatedFuturePlanner(trades, COINS);
+    if (aiEngine.needsRefresh(12)) {
+      await refreshAIPlan().catch(err => addLog(`AI plan refresh failed: ${err.message}`, 'error'));
     }
-  }, 24 * 60 * 60 * 1000);
+  }, 4 * 60 * 60 * 1000); // Check every 4 hours, only refresh if stale
 
   // Start server
   app.listen(PORT, '0.0.0.0', () => {
-    addLog(`Nexus Observatory running on port ${PORT}`, 'success');
+    addLog(`Nexus Observatory v2.0 running on port ${PORT}`, 'success');
     console.log(`\n  Dashboard: http://localhost:${PORT}\n`);
   });
 }

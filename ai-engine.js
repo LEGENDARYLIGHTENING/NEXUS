@@ -1,314 +1,632 @@
-const axios = require('axios');
+// ═══════════════════════════════════════════════════════════════
+// NEXUS AI ENGINE v2.0 — Hybrid Groq + Gemma 4
+//
+// Architecture:
+//   Groq  (Llama 3.3 70B) → Macro / Geopolitical / Narrative layer
+//   Gemma 4 (Google AI)   → Quant / Strategy / Risk layer
+//   Synthesizer           → Combines both into daily trading plan
+//
+// Free tiers used:
+//   Groq  → console.groq.com     (14,400 req/day free)
+//   Gemma → aistudio.google.com  (1M tokens/day free)
+// ═══════════════════════════════════════════════════════════════
 
+// ───────────────────────────────────────────────────────────────
+// MASTER SYSTEM IDENTITY
+// Injected into BOTH models so they share the same trading philosophy
+// ───────────────────────────────────────────────────────────────
+const MASTER_IDENTITY = `
+You are the AI brain of NEXUS — a systematic crypto trading observatory.
+
+YOUR TRADING PHILOSOPHY (internalize this completely):
+- Risk management is the only edge that compounds. Without it, no strategy survives.
+- Fractional Kelly (25%) on a risk sub-account (25% of equity). Never full Kelly in crypto.
+- Elder's rules are non-negotiable: max 2% risk per trade, max 6% total portfolio risk.
+- A trade with poor R:R (below 2:1) is not a trade — it is a donation to the market.
+- Drawdown brakes: half position size at 10% DD, full stop at 20% DD. No exceptions.
+- The edge comes from three layers others ignore: geopolitics, AI narrative flows, and on-chain mechanics.
+- Regime awareness is everything. The same setup that prints in risk-on destroys capital in risk-off.
+- Psychology is infrastructure. Consistent process over emotional outcomes.
+
+YOUR COIN UNIVERSE AND THEIR NARRATIVE GROUPS:
+- BTC, ETH → majors (macro barometer, institutional flow, safe haven within crypto)
+- SOL, AVAX → L1s (developer activity, ecosystem growth, alt season sensitivity)
+- RNDR, FET, TAO → AI tokens (narrative strength, compute demand, AI hype cycles)
+- AAVE → DeFi (TVL flows, protocol revenue, regulatory sensitivity)
+
+GEOPOLITICAL TRIGGERS YOU MONITOR:
+- US-China tech/trade tensions → impacts AI token sentiment directly
+- BRICS / de-dollarization developments → bullish BTC/stablecoin narrative
+- Fed/RBI rate decisions → risk-on/off for entire crypto market
+- Sanctions and regulatory actions (SEC, MiCA, India SEBI) → sector-specific risk
+- Wars, energy crises, capital flight events → Bitcoin safe haven narrative activation
+
+AI NARRATIVE TRIGGERS YOU MONITOR:
+- Major AI model releases (GPT, Gemini, Claude releases) → AI token spike risk
+- Big Tech AI capex announcements → bullish RNDR, FET, TAO
+- AI regulation (EU AI Act enforcement, US executive orders) → uncertainty = sell
+- Compute shortages or GPU supply chain events → bullish RNDR (Render Network)
+
+RESPOND ONLY IN VALID JSON. No markdown. No explanation outside the JSON structure.
+`.trim();
+
+// ───────────────────────────────────────────────────────────────
+// GROQ PROMPT — MACRO & GEOPOLITICAL ANALYST
+// Model: Llama 3.3 70B (best free model for wide reasoning)
+// Task: Read headlines + market context → output regime + narrative scores
+// ───────────────────────────────────────────────────────────────
+function buildGroqPrompt(headlines, prices, performanceSummary) {
+  return `
+${MASTER_IDENTITY}
+
+YOU ARE: The macro and geopolitical analyst layer of NEXUS.
+YOUR JOB: Analyze news headlines, current prices, and market context to determine:
+1. The current global risk regime
+2. Which narrative groups are strengthening or weakening
+3. Geopolitical and AI-specific risks or opportunities
+4. Your confidence in the current regime call
+
+CURRENT MARKET DATA:
+${JSON.stringify(prices, null, 2)}
+
+BOT PERFORMANCE CONTEXT:
+${JSON.stringify(performanceSummary, null, 2)}
+
+RECENT NEWS HEADLINES (last 24h):
+${headlines.length > 0 ? headlines.map((h, i) => `${i + 1}. [${h.source}] ${h.title}`).join('\n') : 'No headlines available — use market price action only.'}
+
+YOUR ANALYSIS FRAMEWORK:
+- Scan each headline for: sanctions, regulation, BRICS/de-dollarization, AI policy, Fed/RBI actions, wars, tech bans
+- Score each narrative group's strength based on headlines + price momentum
+- Detect if we are in a "capital flight to BTC" event, "AI narrative hot" period, or "regulatory crackdown" environment
+- Be specific about WHY you chose the regime — cite actual headlines or price patterns
+
+REQUIRED OUTPUT — respond ONLY with this exact JSON structure:
+
+{
+  "regime": <0 for RISK-OFF | 1 for NEUTRAL | 2 for RISK-ON>,
+  "regime_label": "<RISK-OFF | NEUTRAL | RISK-ON>",
+  "regime_confidence": <0.0 to 1.0>,
+  "regime_reasoning": "<2-3 sentences citing specific headlines or price patterns that drove this decision>",
+  "regime_duration_estimate": "<how long you expect this regime to last: hours | 1-3 days | 1 week | 2+ weeks>",
+
+  "narrative_scores": {
+    "majors": {
+      "score": <0-100, where 100 = extremely bullish narrative>,
+      "direction": "<bullish | bearish | neutral>",
+      "catalyst": "<the specific headline or condition driving this score>"
+    },
+    "L1": {
+      "score": <0-100>,
+      "direction": "<bullish | bearish | neutral>",
+      "catalyst": "<specific catalyst>"
+    },
+    "AI": {
+      "score": <0-100>,
+      "direction": "<bullish | bearish | neutral>",
+      "catalyst": "<specific catalyst, especially relevant to RNDR/FET/TAO>"
+    },
+    "DeFi": {
+      "score": <0-100>,
+      "direction": "<bullish | bearish | neutral>",
+      "catalyst": "<specific catalyst>"
+    }
+  },
+
+  "geopolitical_flags": [
+    {
+      "event": "<name of geopolitical event>",
+      "impact": "<direct | indirect | monitoring>",
+      "affected_groups": ["<majors | L1 | AI | DeFi>"],
+      "direction": "<bullish | bearish | uncertain>",
+      "urgency": "<immediate | 24h | 1 week>"
+    }
+  ],
+
+  "ai_narrative_flags": [
+    {
+      "event": "<AI-specific development>",
+      "tokens_affected": ["<RNDR | FET | TAO>"],
+      "direction": "<bullish | bearish>",
+      "magnitude": "<small | medium | large>"
+    }
+  ],
+
+  "macro_alerts": [
+    "<any critical macro condition that should override normal trading: e.g. 'Fed announcement in 6h — reduce all risk by 50%'>"
+  ],
+
+  "groq_summary": "<one sentence summary of the macro picture right now>"
+}
+`.trim();
+}
+
+// ───────────────────────────────────────────────────────────────
+// GEMMA 4 PROMPT — QUANT & STRATEGY ANALYST
+// Model: gemma-3-4b-it (Google AI Studio free)
+// Task: Read trade stats + risk state → output strategy selection + position guidance
+// ───────────────────────────────────────────────────────────────
+function buildGemmaPrompt(tradeStats, riskState, candleSummary, openPositions) {
+  return `
+${MASTER_IDENTITY}
+
+YOU ARE: The quantitative and strategy analyst layer of NEXUS.
+YOUR JOB: Analyze trade performance, current risk state, and technical conditions to determine:
+1. Which trading strategy should be active (MONO / DUO / QUAD)
+2. Position sizing adjustments based on current performance
+3. Specific coins to prioritize or avoid today
+4. Risk parameter recommendations
+
+STRATEGY DEFINITIONS:
+- MONO: Single position at a time. Used in high-uncertainty or risk-off environments. Max focus, min exposure.
+- DUO: Two concurrent positions. Default mode. Balanced risk across two uncorrelated setups.
+- QUAD: Four concurrent positions. Only in strong risk-on, high-quality signal environment with proven edge.
+
+CURRENT RISK STATE:
+${JSON.stringify(riskState, null, 2)}
+
+TRADE PERFORMANCE STATISTICS:
+${JSON.stringify(tradeStats, null, 2)}
+
+TECHNICAL SUMMARY (recent candle analysis per coin):
+${JSON.stringify(candleSummary, null, 2)}
+
+OPEN POSITIONS RIGHT NOW:
+${JSON.stringify(openPositions, null, 2)}
+
+YOUR ANALYSIS FRAMEWORK:
+- Minimum 20 trades required before switching from MONO (default safe mode)
+- Use Wilson Score Interval to assess if win rate is statistically significant
+- If consecutive losses >= 4: recommend reducing Kelly fraction by 25%
+- If Sharpe < 0.5 over last 20 trades: recommend MONO mode regardless of regime
+- If max drawdown is within 5% of the DD kill level: recommend immediate MONO + 50% size reduction
+- ATR expansion means volatility is rising — widen stops, reduce size
+- Do not recommend QUAD unless: win rate > 52%, avg R > 1.8, Sharpe > 1.0, regime is RISK-ON
+
+REQUIRED OUTPUT — respond ONLY with this exact JSON structure:
+
+{
+  "recommended_strategy": "<MONO | DUO | QUAD>",
+  "strategy_confidence": <0.0 to 1.0>,
+  "strategy_reasoning": "<2-3 sentences explaining why this strategy fits current performance data>",
+
+  "kelly_adjustment": {
+    "current_fraction": <current Kelly fraction as decimal, e.g. 0.25>,
+    "recommended_fraction": <recommended Kelly fraction, e.g. 0.20>,
+    "reason": "<why adjust or maintain>"
+  },
+
+  "coin_prioritization": {
+    "prioritize": [
+      {
+        "coin": "<BTC | ETH | SOL | RNDR | FET | TAO | AVAX | AAVE>",
+        "reason": "<technical or structural reason to focus here today>",
+        "signal_quality": "<high | medium | low>"
+      }
+    ],
+    "avoid": [
+      {
+        "coin": "<coin to avoid today>",
+        "reason": "<why — e.g. earnings unlock event, thin liquidity, correlated with position already open>"
+      }
+    ]
+  },
+
+  "risk_adjustments": {
+    "per_trade_risk_pct": <recommended %, e.g. 1.5>,
+    "portfolio_risk_cap_pct": <recommended portfolio cap %, e.g. 5.0>,
+    "stop_type": "<fixed_pct | atr_based | swing_based>",
+    "stop_multiplier": <ATR multiplier if ATR-based, e.g. 2.5>,
+    "min_rr": <minimum acceptable R:R ratio, e.g. 2.0>
+  },
+
+  "performance_assessment": {
+    "edge_status": "<proven | developing | insufficient_data | degraded>",
+    "concerns": ["<list any statistical concerns about current performance>"],
+    "positives": ["<list what is working well in the data>"]
+  },
+
+  "gemma_summary": "<one sentence summary of the quant picture right now>"
+}
+`.trim();
+}
+
+// ───────────────────────────────────────────────────────────────
+// SYNTHESIZER PROMPT — Final Plan Generator
+// This runs AFTER both Groq and Gemma respond
+// Takes both outputs and produces the actionable daily plan
+// Can run on either model — we use Groq for speed
+// ───────────────────────────────────────────────────────────────
+function buildSynthesizerPrompt(groqOutput, gemmaOutput, currentConfig) {
+  return `
+${MASTER_IDENTITY}
+
+YOU ARE: The synthesis and decision layer of NEXUS.
+YOUR JOB: You have received independent analysis from two AI layers:
+1. GROQ MACRO LAYER — geopolitical and narrative analysis
+2. GEMMA QUANT LAYER — statistical and strategy analysis
+
+Your task is to reconcile any conflicts between them and produce the final, unified daily trading plan.
+
+CONFLICT RESOLUTION RULES:
+- If regime conflict: macro layer (Groq) wins on regime direction, quant layer (Gemma) wins on position sizing
+- If strategy conflict: defer to quant layer (Gemma) unless macro layer signals extreme risk-off (regime=0), in which case force MONO
+- If coin prioritization conflicts: accept both lists, merge and rank by agreement
+- Always apply the MORE conservative risk parameter if they differ
+
+GROQ MACRO ANALYSIS:
+${JSON.stringify(groqOutput, null, 2)}
+
+GEMMA QUANT ANALYSIS:
+${JSON.stringify(gemmaOutput, null, 2)}
+
+CURRENT BOT CONFIG:
+${JSON.stringify(currentConfig, null, 2)}
+
+REQUIRED OUTPUT — respond ONLY with this exact JSON structure:
+
+{
+  "plan_date": "<ISO date string>",
+  "plan_version": "hybrid-v2",
+
+  "final_regime": <0 | 1 | 2>,
+  "final_regime_label": "<RISK-OFF | NEUTRAL | RISK-ON>",
+  "regime_source": "<groq | gemma | consensus | groq_overrode_gemma | gemma_overrode_groq>",
+
+  "final_strategy": "<MONO | DUO | QUAD>",
+  "strategy_source": "<groq | gemma | consensus>",
+
+  "final_risk_params": {
+    "kelly_fraction": <final Kelly fraction>,
+    "per_trade_risk_pct": <final per-trade risk %>,
+    "portfolio_risk_cap_pct": <final portfolio cap %>,
+    "stop_multiplier": <ATR multiplier>,
+    "min_rr": <minimum R:R>
+  },
+
+  "coins_to_watch_today": [
+    {
+      "coin": "<coin>",
+      "bias": "<long | short | neutral>",
+      "narrative_score": <0-100>,
+      "signal_quality": "<high | medium | low>",
+      "key_level": "<price level to watch, e.g. 'support at 65000' or 'resistance at 3900'>",
+      "why": "<one sentence combining macro + quant reasoning>"
+    }
+  ],
+
+  "coins_to_avoid_today": [
+    {
+      "coin": "<coin>",
+      "reason": "<combined reason from both layers>"
+    }
+  ],
+
+  "macro_alerts_active": ["<any active macro alerts that affect trading today>"],
+
+  "24h_outlook": "<3-4 sentence narrative combining macro and quant perspective on the next 24 hours>",
+
+  "ai_edge_today": "<one sentence describing the specific geopolitical or AI narrative edge available today that generic bots are missing>",
+
+  "conflicts_found": [
+    {
+      "topic": "<what the two layers disagreed on>",
+      "groq_said": "<Groq's view>",
+      "gemma_said": "<Gemma's view>",
+      "resolution": "<how you resolved it and why>"
+    }
+  ],
+
+  "confidence_overall": <0.0 to 1.0, overall confidence in this plan>,
+
+  "next_review": "<when to re-run this analysis: in X hours>"
+}
+`.trim();
+}
+
+// ───────────────────────────────────────────────────────────────
+// AI ENGINE CLASS
+// ───────────────────────────────────────────────────────────────
 class AIEngine {
-  constructor(dataStore) {
-    this.db = dataStore;
-    this.currentSentiment = {}; // { coinId: { score: 0.5, lastUpdate: ts, event: '...' } }
-    this.manualEvents = [];
-    // Dedupe cache for training pairs: key -> last timestamp
-    this._harvestSeen = new Map();
-    this._harvestStats = { accepted: 0, rejected: 0, byQuality: { high: 0, medium: 0, low: 0 } };
+  constructor(config = {}) {
+    this.groqApiKey = config.groqApiKey || process.env.GROQ_API_KEY;
+    this.gemmaApiKey = config.gemmaApiKey || process.env.GEMMA_API_KEY; // Google AI Studio
+    this.groqModel = config.groqModel || 'llama-3.3-70b-versatile';
+    this.gemmaModel = config.gemmaModel || 'gemma-3-4b-it';
+    this.lastPlan = null;
+    this.lastPlanAt = null;
+    this.planHistory = [];
+    this.logs = [];
   }
 
-  /**
-   * Inject a geopolitical event (Manual or Automated)
-   */
-  injectEvent(coinId, score, eventText, source = 'X') {
-    this.currentSentiment[coinId] = {
-      score,
-      text: eventText,
-      timestamp: Date.now(),
-      source
-    };
-    this.db.saveSentiment(coinId, score, eventText, source);
-    console.log(`[AI-ENGINE] Event Injected: ${coinId} | Score: ${score} | ${eventText}`);
+  _log(msg, type = 'info') {
+    const entry = { msg: `[AI] ${msg}`, type, ts: Date.now() };
+    this.logs.unshift(entry);
+    if (this.logs.length > 100) this.logs = this.logs.slice(0, 100);
+    console.log(`[AI:${type.toUpperCase()}] ${msg}`);
   }
 
-  /**
-   * Tag a significant price move with currently active sentiment
-   */
-  tagPriceMove(coinId, pctChange, currentPrice) {
-    const sentiment = this.currentSentiment[coinId] || { score: 0, text: 'Neutral / No Data', source: 'System' };
-    
-    // Save a high-fidelity snapshot of the market state at the time of the move
-    const snapshot = {
-      price: currentPrice,
-      pctChange,
-      sentimentScore: sentiment.score,
-      sentimentText: sentiment.text,
-      sentimentSource: sentiment.source,
-      timestamp: Date.now()
-    };
+  // ─── GROQ API CALL ───
+  async callGroq(prompt, temperature = 0.3) {
+    if (!this.groqApiKey) throw new Error('GROQ_API_KEY not set');
 
-    this.db.saveSnapshot(coinId, snapshot);
-    
-    // Auto-Harvest Volatility Event
-    this.harvestTrainingData(coinId, pctChange > 0 ? 'BOUNCE' : 'DROP', { 
-      pnl: pctChange, 
-      direction: pctChange > 0 ? 'UP' : 'DOWN', 
-      reason: 'volatility_spike' 
+    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${this.groqApiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: this.groqModel,
+        messages: [{ role: 'user', content: prompt }],
+        temperature,
+        max_tokens: 2000,
+        response_format: { type: 'json_object' },
+      }),
     });
 
-    return snapshot;
-  }
-
-  /**
-   * Simulate "X-Sentiment" for the 8-12 week data generation phase
-   * In production, this would be replaced by a real X API scraper
-   */
-  generateSimulatedAlpha(coins) {
-    const triggers = [
-      { text: "Geopolitical tensions rising in Middle East", score: -0.8, impact: ['BTC', 'ETH'] },
-      { text: "New AI regulation proposed in EU", score: -0.4, impact: ['RNDR', 'TAO', 'FET'] },
-      { text: "Large wallet movement detected on Solana", score: -0.2, impact: ['SOL'] },
-      { text: "X-Alpha: Bullish divergence on AI sector stocks", score: 0.7, impact: ['RNDR', 'TAO', 'FET'] },
-      { text: "Rumor: Major financial institution to buy BTC", score: 0.9, impact: ['BTC'] },
-    ];
-
-    // Gated: only runs when explicitly enabled. Synthetic sentiment pollutes training data.
-    if (process.env.ENABLE_SIMULATED_ALPHA !== 'true') return;
-    if (Math.random() < 0.1) {
-      const trigger = triggers[Math.floor(Math.random() * triggers.length)];
-      trigger.impact.forEach(coinId => {
-        this.injectEvent(coinId, trigger.score, trigger.text, 'X-Simulated');
-      });
+    if (!res.ok) {
+      const err = await res.text();
+      throw new Error(`Groq API error ${res.status}: ${err}`);
     }
+
+    const data = await res.json();
+    const text = data.choices?.[0]?.message?.content;
+    if (!text) throw new Error('Groq returned empty response');
+    return JSON.parse(text);
   }
 
-  /**
-   * Fetch latest headlines from NewsAPI for context
-   */
-  async fetchGeopoliticalNews() {
-    const apiKey = process.env.NEWS_API_KEY;
-    if (!apiKey) return [];
-    const date = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-    const url = `https://newsapi.org/v2/everything?q=geopolitical+crypto+market&from=${date}&sortBy=relevancy&pageSize=10&apiKey=${apiKey}`;
-    try {
-      const res = await axios.get(url);
-      return (res.data.articles || []).map(a => ({ title: a.title }));
-    } catch (e) {
-      return [];
-    }
-  }
+  // ─── GEMMA 4 API CALL (Google AI Studio) ───
+  async callGemma(prompt, temperature = 0.2) {
+    if (!this.gemmaApiKey) throw new Error('GEMMA_API_KEY not set');
 
-  /**
-   * Verify if the previous plan was correct based on subsequent price action
-   */
-  async verifyLatestPlan(trades, candlesMap) {
-    const latestPlan = this.db.getFuturePlans(1)[0];
-    if (!latestPlan || latestPlan.verified) return null;
-
-    // A plan is successful if trades associated with it (or market moves during its window) were profitable
-    // For now, we correlate it with the last 24h PnL
-    const dayTrades = trades.filter(t => t.closedAt > latestPlan.timestamp);
-    const winRate = dayTrades.length > 0 ? dayTrades.filter(t => t.pnl > 0).length / dayTrades.length : 0;
-    
-    // Tag the plan as verified
-    latestPlan.verified = true;
-    
-    const status = winRate >= 0.5 ? 'SUCCESS' : dayTrades.length > 0 ? 'FAILURE' : 'NEUTRAL';
-    const evaluation = status === 'SUCCESS' 
-      ? `The brain correctly identified the regime. Win rate: ${(winRate*100).toFixed(0)}%.` 
-      : status === 'FAILURE' 
-        ? `The strategy failed. Losses occurred because ${latestPlan.plan} didn't protect against the actual market shift.`
-        : 'The market was flat; no significant trades were triggered by this plan.';
-    
-    const log = {
-      planId: latestPlan.timestamp,
-      status,
-      evaluation,
-      timestamp: Date.now()
-    };
-    
-    this.db.saveLearningLog(log);
-    this.harvestTrainingData(latestPlan.coin || 'MARKET', status, { pnl: status === 'SUCCESS' ? 1 : -1, direction: 'STRATEGY', reason: 'ai_verification' });
-    
-    return log;
-  }
-
-  /**
-   * THE BRAIN: Determine the best strategy (MONO, DUO, QUAD) 
-   * based on virtual battle results from RiskEngine
-   */
-  determineBestStrategy(strategyBattle, currentActive = 'DUO') {
-    if (!strategyBattle) return currentActive;
-
-    // Wilson score lower bound (95%) — robust small-sample confidence.
-    const wilsonLower = (wins, n, z = 1.96) => {
-      if (n === 0) return 0;
-      const p = wins / n;
-      const denom = 1 + (z * z) / n;
-      const center = p + (z * z) / (2 * n);
-      const margin = z * Math.sqrt((p * (1 - p) + (z * z) / (4 * n)) / n);
-      return (center - margin) / denom;
-    };
-
-    const MIN_TRADES = 20;
-    const SWITCH_THRESHOLD = 0.45; // Wilson lower bound must exceed this to switch
-
-    let best = currentActive;
-    let bestLower = -1;
-    const report = {};
-
-    for (const [key, stats] of Object.entries(strategyBattle)) {
-      const lb = stats.trades >= MIN_TRADES ? wilsonLower(stats.wins, stats.trades) : 0;
-      report[key] = { trades: stats.trades, wins: stats.wins, wilsonLB: +lb.toFixed(3) };
-      if (stats.trades < MIN_TRADES) continue;
-      if (lb > bestLower) {
-        bestLower = lb;
-        if (lb > SWITCH_THRESHOLD) best = key;
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${this.gemmaModel}:generateContent?key=${this.gemmaApiKey}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: {
+            temperature,
+            maxOutputTokens: 2000,
+            responseMimeType: 'application/json',
+          },
+        }),
       }
+    );
+
+    if (!res.ok) {
+      const err = await res.text();
+      throw new Error(`Gemma API error ${res.status}: ${err}`);
     }
 
-    console.log(`[AI-BRAIN] Strategy gate (min ${MIN_TRADES} trades, Wilson LB > ${SWITCH_THRESHOLD}):`, report, `→ active=${best}`);
-    return best;
+    const data = await res.json();
+    const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (!text) throw new Error('Gemma returned empty response');
+
+    // Strip any accidental markdown fences
+    const clean = text.replace(/```json|```/g, '').trim();
+    return JSON.parse(clean);
   }
 
-  /**
-   * AI BRAIN (Gemma): Automated Future Planner
-   * Runs daily to analyze performance and generate tomorrow's roadmap
-   */
-  async automatedFuturePlanner(trades, coins, candlesMap) {
-    const yesterdayLog = await this.verifyLatestPlan(trades, candlesMap);
-    const news = await this.fetchGeopoliticalNews();
-    // Rank snapshots by informativeness rather than recency.
-    const snapshots = this.getRankedSnapshots(5);
-
-    const best = trades.filter(t => t.pnl > 0).sort((a,b) => b.pnl - a.pnl).slice(0, 3);
-    const worst = trades.filter(t => t.pnl < 0).sort((a,b) => a.pnl - b.pnl).slice(0, 3);
-    
-    const prompt = `You are the NEXUS AI SELF-CORRECTING BRAIN (Gemma 2). 
-Your goal is to build a "Bulletproof Machine" by learning from hits and misses.
-
-YESTERDAY'S PERFORMANCE (Your actual trades):
-- Result: ${yesterdayLog ? yesterdayLog.status : 'N/A'}
-- Evaluation: ${yesterdayLog ? yesterdayLog.evaluation : 'Start of training.'}
-
-TOP SUCCESSES:
-${best.map(t => `- ${t.coin} ${t.direction}: +$${t.pnl.toFixed(0)}`).join('\n')}
-
-TOP FAILURES:
-${worst.map(t => `- ${t.coin} ${t.direction}: -$${Math.abs(t.pnl).toFixed(0)}`).join('\n')}
-
-OPPORTUNITIES YOU MISSED (Significant market moves you didn't trade):
-${snapshots.map(s => `- ${s.coin}: ${s.data.pctChange > 0 ? 'UP' : 'DOWN'} ${Math.abs(s.data.pctChange).toFixed(1)}% | Context: ${s.data.sentimentText}`).join('\n')}
-
-GEOPOLITICAL NEWS (Last 24h):
-${news.map(n => `- ${n.title}`).join('\n')}
-
-INSTRUCTIONS:
-1. SELF-CORRECTION: If you failed yesterday (Result: FAILURE), what specific "bullshit" (noise) did you believe? If you won, what was the valid signal?
-2. MISSED OPPORTUNITIES: Look at the moves you missed. Why didn't your strategy catch them?
-3. TOMORROW'S PLAN: Specify 1-2 coins to watch and a directional bias.
-4. PRECAUTIONS: What should we avoid tomorrow?
-
-Format your output as a JSON object: { "reasoning": "...", "plan": "...", "advice": "...", "precautions": "...", "confidence": 0-100 }`;
-
+  // ─── SAFE CALL WITH FALLBACK ───
+  async safeCall(fn, label, fallback) {
     try {
-      const res = await axios.post(`${process.env.OLLAMA_HOST}/api/generate`, {
-        model: process.env.OLLAMA_MODEL || 'gemma',
-        prompt: prompt,
-        stream: false,
-        format: 'json'
-      });
-      
-      const result = JSON.parse(res.data.response);
-      this.db.saveFuturePlan(result);
+      const result = await fn();
+      this._log(`${label} responded successfully`, 'success');
       return result;
-    } catch (e) {
-      console.error('[AI-ENGINE] Ollama Planning Failed:', e.message);
-      return { reasoning: 'Ollama Offline', plan: 'Manual Check Required', advice: 'Caution', confidence: 0 };
+    } catch (err) {
+      this._log(`${label} failed: ${err.message}`, 'error');
+      return fallback;
     }
   }
 
-  /**
-   * THE 10K HARVESTER — now with advanced filtration + quality tiers.
-   * Discards bullshit data (synthetic, insignificant, duplicates, unverifiable).
-   * Quality tiers:
-   *   high   — closed real trade, |R| >= 2, non-synthetic sentiment
-   *   medium — closed real trade, |R| >= 1
-   *   low    — everything else (stored but EXCLUDED from fine-tune export)
-   */
-  harvestTrainingData(coinId, outcome, trade) {
-    const sentiment = this.currentSentiment[coinId] || { score: 0, text: 'Neutral / System Data', source: 'System' };
-    const pctOrPnl = typeof trade.pnl === 'number' ? trade.pnl : 0;
-    const isRealTrade = trade.reason && trade.reason !== 'volatility_spike' && trade.reason !== 'ai_verification';
-    const isSynthetic = sentiment.source === 'X-Simulated';
-
-    // ─── FILTER 1: Reject synthetic sentiment pairs entirely ───
-    if (isSynthetic && !isRealTrade) {
-      this._harvestStats.rejected++;
-      return { accepted: false, reason: 'synthetic_sentiment' };
-    }
-
-    // ─── FILTER 2: Reject insignificant volatility spikes (<2%) ───
-    if (trade.reason === 'volatility_spike' && Math.abs(pctOrPnl) < 2.0) {
-      this._harvestStats.rejected++;
-      return { accepted: false, reason: 'insignificant_move' };
-    }
-
-    // ─── FILTER 3: Dedupe (same coin + sentiment text within 10 min) ───
-    const dedupeKey = `${coinId}|${sentiment.text}|${trade.direction || ''}`;
-    const lastSeen = this._harvestSeen.get(dedupeKey) || 0;
-    if (Date.now() - lastSeen < 10 * 60 * 1000) {
-      this._harvestStats.rejected++;
-      return { accepted: false, reason: 'duplicate_window' };
-    }
-    this._harvestSeen.set(dedupeKey, Date.now());
-    // Trim dedupe cache
-    if (this._harvestSeen.size > 500) {
-      const cutoff = Date.now() - 60 * 60 * 1000;
-      for (const [k, v] of this._harvestSeen) if (v < cutoff) this._harvestSeen.delete(k);
-    }
-
-    // ─── QUALITY TIER ───
-    const absR = Math.abs(trade.rResult || 0);
-    let quality = 'low';
-    if (isRealTrade && absR >= 2 && !isSynthetic) quality = 'high';
-    else if (isRealTrade && absR >= 1) quality = 'medium';
-
-    const pair = {
-      instruction: `Analyze the market reaction to sentiment and evaluate the trading decision.`,
-      input: `Sentiment: "${sentiment.text}" (Impact: ${sentiment.score}, Source: ${sentiment.source}). Action: ${trade.direction} on ${coinId}.`,
-      output: `Result: ${outcome}. PnL: ${pctOrPnl > 0 ? '+' : ''}${pctOrPnl.toFixed(2)}. R: ${(trade.rResult || 0).toFixed(2)}. Sentiment was ${outcome === 'SUCCESS' || outcome === 'BOUNCE' ? 'accurately' : 'incorrectly'} priced.`,
-      metadata: {
-        coin: coinId,
-        type: trade.reason,
-        quality,
-        rResult: trade.rResult || 0,
-        ts: Date.now()
-      }
+  // ─── FALLBACK PLAN (when both APIs fail) ───
+  buildFallbackPlan(reason) {
+    this._log(`Using fallback plan: ${reason}`, 'warn');
+    return {
+      plan_date: new Date().toISOString(),
+      plan_version: 'fallback-v2',
+      final_regime: 1,
+      final_regime_label: 'NEUTRAL',
+      regime_source: 'fallback',
+      final_strategy: 'MONO',
+      final_risk_params: {
+        kelly_fraction: 0.20,
+        per_trade_risk_pct: 1.0,
+        portfolio_risk_cap_pct: 4.0,
+        stop_multiplier: 2.5,
+        min_rr: 2.0,
+      },
+      coins_to_watch_today: [],
+      coins_to_avoid_today: [],
+      macro_alerts_active: [`AI analysis unavailable: ${reason} — running conservative defaults`],
+      '24h_outlook': 'AI analysis unavailable. Running in conservative MONO mode with reduced position sizes until connectivity is restored.',
+      ai_edge_today: 'No AI edge available — manual regime override recommended.',
+      conflicts_found: [],
+      confidence_overall: 0.0,
+      next_review: 'in 1 hour',
     };
-
-    this.db.saveTrainingPair(pair);
-    this._harvestStats.accepted++;
-    this._harvestStats.byQuality[quality]++;
-    console.log(`[HARVESTER] accepted=${this._harvestStats.accepted} rejected=${this._harvestStats.rejected} | tier=${quality} | ${coinId}/${outcome}`);
-    return { accepted: true, quality };
   }
 
-  getHarvestStats() {
-    return this._harvestStats;
+  // ─── MAIN PLAN GENERATION ───
+  // This is the core function — runs Groq + Gemma in parallel, then synthesizes
+  async generateDailyPlan({ headlines, prices, performanceSummary, tradeStats, riskState, candleSummary, openPositions, currentConfig }) {
+    this._log('Starting hybrid AI analysis (Groq + Gemma 4)...', 'info');
+    const startTime = Date.now();
+
+    // ─── STEP 1: Run Groq and Gemma in PARALLEL ───
+    const [groqResult, gemmaResult] = await Promise.all([
+      this.safeCall(
+        () => this.callGroq(buildGroqPrompt(headlines, prices, performanceSummary)),
+        'Groq (Macro)',
+        {
+          regime: 1,
+          regime_label: 'NEUTRAL',
+          regime_confidence: 0,
+          regime_reasoning: 'Groq unavailable — defaulting to neutral',
+          narrative_scores: { majors: { score: 50, direction: 'neutral', catalyst: 'no data' }, L1: { score: 50, direction: 'neutral', catalyst: 'no data' }, AI: { score: 50, direction: 'neutral', catalyst: 'no data' }, DeFi: { score: 50, direction: 'neutral', catalyst: 'no data' } },
+          geopolitical_flags: [],
+          ai_narrative_flags: [],
+          macro_alerts: [],
+          groq_summary: 'Groq unavailable',
+        }
+      ),
+      this.safeCall(
+        () => this.callGemma(buildGemmaPrompt(tradeStats, riskState, candleSummary, openPositions)),
+        'Gemma 4 (Quant)',
+        {
+          recommended_strategy: 'MONO',
+          strategy_confidence: 0,
+          strategy_reasoning: 'Gemma unavailable — defaulting to MONO',
+          kelly_adjustment: { current_fraction: 0.25, recommended_fraction: 0.20, reason: 'Gemma unavailable' },
+          coin_prioritization: { prioritize: [], avoid: [] },
+          risk_adjustments: { per_trade_risk_pct: 1.0, portfolio_risk_cap_pct: 4.0, stop_type: 'atr_based', stop_multiplier: 2.5, min_rr: 2.0 },
+          performance_assessment: { edge_status: 'insufficient_data', concerns: [], positives: [] },
+          gemma_summary: 'Gemma unavailable',
+        }
+      ),
+    ]);
+
+    // ─── STEP 2: Synthesize with Groq (fast) ───
+    const finalPlan = await this.safeCall(
+      () => this.callGroq(buildSynthesizerPrompt(groqResult, gemmaResult, currentConfig), 0.2),
+      'Synthesizer',
+      this.buildFallbackPlan('Synthesizer failed')
+    );
+
+    // ─── STEP 3: Store and return ───
+    const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
+    this._log(`Hybrid analysis complete in ${elapsed}s | Regime: ${finalPlan.final_regime_label} | Strategy: ${finalPlan.final_strategy} | Confidence: ${(finalPlan.confidence_overall * 100).toFixed(0)}%`, 'success');
+
+    this.lastPlan = {
+      ...finalPlan,
+      _raw: { groq: groqResult, gemma: gemmaResult },
+      _meta: { elapsed_seconds: parseFloat(elapsed), generated_at: Date.now() },
+    };
+    this.lastPlanAt = Date.now();
+    this.planHistory.unshift(this.lastPlan);
+    if (this.planHistory.length > 48) this.planHistory = this.planHistory.slice(0, 48);
+
+    return this.lastPlan;
   }
 
-  /**
-   * RANKED SNAPSHOTS — prioritize by |pctChange| × recency × sentiment weight.
-   * Surfaces the most informative "missed opportunities" instead of just newest.
-   */
-  getRankedSnapshots(limit = 5) {
-    const raw = this.db.getSnapshots(100);
-    const now = Date.now();
-    const scored = raw.map(s => {
-      const pct = Math.abs(s.data?.pctChange || 0);
-      const ageMin = Math.max(1, (now - (s.timestamp || now)) / 60000);
-      const recency = 1 / Math.log(1 + ageMin); // decays slowly
-      const sentWeight = 1 + Math.abs(s.data?.sentimentScore || 0);
-      const rank = pct * recency * sentWeight;
-      return { ...s, rank };
-    });
-    scored.sort((a, b) => b.rank - a.rank);
-    return scored.slice(0, limit);
+  // ─── CHECK IF PLAN NEEDS REFRESH ───
+  // Returns true if no plan exists or plan is older than maxAgeHours
+  needsRefresh(maxAgeHours = 24) {
+    if (!this.lastPlanAt) return true;
+    const ageMs = Date.now() - this.lastPlanAt;
+    return ageMs > maxAgeHours * 60 * 60 * 1000;
+  }
+
+  // ─── GET REGIME FOR RISK ENGINE ───
+  getCurrentRegime() {
+    return this.lastPlan?.final_regime ?? 1; // Default NEUTRAL
+  }
+
+  // ─── GET STRATEGY ───
+  getCurrentStrategy() {
+    return this.lastPlan?.final_strategy ?? 'MONO';
+  }
+
+  // ─── GET RISK PARAMS ───
+  getCurrentRiskParams() {
+    return this.lastPlan?.final_risk_params ?? {
+      kelly_fraction: 0.20,
+      per_trade_risk_pct: 1.0,
+      portfolio_risk_cap_pct: 4.0,
+      stop_multiplier: 2.5,
+      min_rr: 2.0,
+    };
+  }
+
+  // ─── EXPORT STATE ───
+  exportState() {
+    return {
+      lastPlan: this.lastPlan,
+      lastPlanAt: this.lastPlanAt,
+      planHistory: this.planHistory.slice(0, 10),
+    };
+  }
+
+  importState(state) {
+    if (!state) return;
+    this.lastPlan = state.lastPlan || null;
+    this.lastPlanAt = state.lastPlanAt || null;
+    this.planHistory = state.planHistory || [];
   }
 }
 
-module.exports = AIEngine;
+// ─── HELPER: Build candle summary for Gemma ───
+function buildCandleSummary(candleCache, signalEngine) {
+  const summary = {};
+  for (const [coinId, candles] of Object.entries(candleCache)) {
+    if (!candles || candles.length < 20) continue;
+    const closes = candles.map(c => c[4]);
+    const last = closes[closes.length - 1];
+    const prev = closes[closes.length - 2];
+    const atr = signalEngine?.computeATR?.(candles) || 0;
+    const rsi = signalEngine?.computeRSI?.(closes) || 50;
+    const sma10 = closes.slice(-10).reduce((s, v) => s + v, 0) / 10;
+    const sma20 = closes.slice(-20).reduce((s, v) => s + v, 0) / 20;
+
+    const change24h = candles.length >= 24
+      ? ((last - candles[candles.length - 24][4]) / candles[candles.length - 24][4] * 100)
+      : 0;
+
+    summary[coinId] = {
+      price: last,
+      change_24h_pct: parseFloat(change24h.toFixed(2)),
+      rsi: parseFloat(rsi.toFixed(1)),
+      atr: parseFloat(atr.toFixed(4)),
+      atr_pct: parseFloat((atr / last * 100).toFixed(2)),
+      trend: sma10 > sma20 ? 'up' : sma10 < sma20 ? 'down' : 'flat',
+      sma10_vs_sma20: sma10 > sma20 ? 'bullish_cross' : 'bearish_cross',
+      momentum: last > prev ? 'up_tick' : 'down_tick',
+      volatility: atr / last > 0.03 ? 'high' : atr / last > 0.015 ? 'medium' : 'low',
+    };
+  }
+  return summary;
+}
+
+// ─── HELPER: Fetch news headlines ───
+async function fetchHeadlines(newsApiKey) {
+  if (!newsApiKey) return [];
+  try {
+    const queries = [
+      'crypto regulation',
+      'bitcoin geopolitics',
+      'AI tokens cryptocurrency',
+      'BRICS dollar crypto',
+      'Fed interest rates crypto',
+    ];
+    const results = [];
+    for (const q of queries) {
+      const url = `https://newsapi.org/v2/everything?q=${encodeURIComponent(q)}&sortBy=publishedAt&pageSize=3&apiKey=${newsApiKey}`;
+      const res = await fetch(url);
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (data.articles) {
+        results.push(...data.articles.map(a => ({
+          title: a.title,
+          source: a.source?.name || 'unknown',
+          publishedAt: a.publishedAt,
+        })));
+      }
+      await new Promise(r => setTimeout(r, 200));
+    }
+    // Deduplicate and return top 15
+    const seen = new Set();
+    return results.filter(h => {
+      if (seen.has(h.title)) return false;
+      seen.add(h.title);
+      return true;
+    }).slice(0, 15);
+  } catch (err) {
+    console.error('[AI] News fetch failed:', err.message);
+    return [];
+  }
+}
+
+module.exports = { AIEngine, buildCandleSummary, fetchHeadlines };
