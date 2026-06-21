@@ -38,6 +38,8 @@ const db = new DataStore(path.join(__dirname, 'data'));
 const riskEngine = new RiskEngine();
 const signalEngine = new SignalEngine();
 const aiEngine = new AIEngine();
+const RegimeOverlay = require('./regime-overlay');
+const regimeOverlay = new RegimeOverlay();
 
 // ─── RESTORE STATE ───
 const savedState = db.getState('risk_engine');
@@ -188,12 +190,16 @@ function connectBinanceWS() {
               lastCandle[3] = Math.min(lastCandle[3], parseFloat(k.l));
               lastCandle[4] = price;
               lastCandle[5] = parseFloat(k.v);
-            } else if (k.x) {
-              // New closed candle
+            } else {
+              // New candle started
               const candle = [k.t, parseFloat(k.o), parseFloat(k.h), parseFloat(k.l), price, parseFloat(k.v)];
               candleCache[coin.id].push(candle);
               if (candleCache[coin.id].length > 150) candleCache[coin.id].shift();
-              db.saveCandles(coin.id, [candle]);
+            }
+            
+            // Save to DB only when closed
+            if (k.x) {
+              db.saveCandles(coin.id, candleCache[coin.id]);
             }
           }
         }
@@ -232,6 +238,9 @@ function botTick() {
 function _botTickInner() {
   if (!botRunning) return;
 
+  // Poll binance for OI/Funding
+  regimeOverlay.pollBinance(COINS).catch(err => console.error(err));
+
   // ─── 0. Daily Reset ───
   const today = new Date().toDateString();
   if (riskEngine.lastResetDate !== today) {
@@ -253,18 +262,18 @@ function _botTickInner() {
   // Apply AI-recommended risk params (only if plan exists with confidence)
   const aiParams = aiEngine.getCurrentRiskParams();
   if (aiEngine.lastPlan && aiEngine.lastPlan.confidence_overall > 0) {
-    riskEngine.kellyFraction = aiParams.kelly_fraction;
+    riskEngine.kellyFraction = aiParams.kelly_fraction || riskEngine.kellyFraction || 0.20;
     
     // Scale decimal formats (e.g. 0.02) to percentage format (e.g. 2) if necessary
-    let perTrade = aiParams.per_trade_risk_pct;
+    let perTrade = aiParams.per_trade_risk_pct || (riskEngine.perTradeRiskMax * 100) || 1.0;
     if (perTrade < 0.2) perTrade *= 100;
     riskEngine.perTradeRiskMax = perTrade / 100;
 
-    let portRisk = aiParams.portfolio_risk_cap_pct;
+    let portRisk = aiParams.portfolio_risk_cap_pct || (riskEngine.portRiskMax * 100) || 4.0;
     if (portRisk < 0.6) portRisk *= 100;
     riskEngine.portRiskMax = portRisk / 100;
 
-    riskEngine.minRR = aiParams.min_rr;
+    riskEngine.minRR = aiParams.min_rr || riskEngine.minRR || 2.0;
   }
 
   // AI avoid list
@@ -343,9 +352,8 @@ function _botTickInner() {
 
     const signal = result.direction ? result : null;
     if (!signal) continue;
-
-    // Size through risk engine
-    const sized = riskEngine.sizePosition(signal);
+    signal.direction = signal.direction || signal.type.replace('ENTRY_', '');
+    const sized = riskEngine.sizePosition(signal, regimeOverlay);
 
     if (sized.approved) {
       const pos = riskEngine.openPosition(sized);
@@ -394,7 +402,7 @@ function _botTickInner() {
         timestamp: Date.now(), source: 'RESEARCH'
       };
 
-      const sized = riskEngine.sizePosition(resSignal);
+      const sized = riskEngine.sizePosition(resSignal, regimeOverlay);
       if (sized.approved) {
         const pos = riskEngine.openPosition(sized);
         if (pos) {
@@ -424,6 +432,10 @@ app.get('/api/dashboard', (req, res) => {
   const perf = riskEngine.getPerformance();
   res.json({
     ...perf,
+    kellyFraction: riskEngine.kellyFraction,
+    perTradeRiskMax: riskEngine.perTradeRiskMax,
+    portRiskMax: riskEngine.portRiskMax,
+    maxDrawdown: riskEngine.maxDrawdown,
     botRunning,
     livePrices,
     logs: logs.slice(0, 50),
@@ -435,6 +447,15 @@ app.get('/api/dashboard', (req, res) => {
     datasetStats: db.getDatasetStats()
   });
 });
+
+// API Authentication Middleware for admin commands
+function requireAuth(req, res, next) {
+  const token = req.headers['x-nexus-key'];
+  if (!token || token !== (process.env.NEXUS_API_KEY || 'godmode')) {
+    return res.status(401).json({ error: 'Unauthorized. Missing or invalid x-nexus-key header.' });
+  }
+  next();
+}
 
 app.get('/api/dataset/stats', (req, res) => {
   res.json(db.getDatasetStats());
@@ -497,7 +518,7 @@ app.get('/api/sentiment', (req, res) => {
   res.json(db.getSentiment(50));
 });
 
-app.post('/api/sentiment/inject', (req, res) => {
+app.post('/api/sentiment/inject', requireAuth, (req, res) => {
   const { coin, score, text, source } = req.body;
   if (!coin || score === undefined) return res.status(400).json({ error: 'Missing coin or score' });
   injectSentiment(coin, score, text || 'Manual Entry', source || 'User');
@@ -513,7 +534,7 @@ app.get('/api/ai/plan', (req, res) => {
   res.json(aiEngine.lastPlan || null);
 });
 
-app.post('/api/ai/plan', async (req, res) => {
+app.post('/api/ai/plan', requireAuth, async (req, res) => {
   try {
     const result = await refreshAIPlan();
     res.json(result);
@@ -543,7 +564,7 @@ app.get('/api/ai/learning', (req, res) => {
 });
 
 // ─── Bot control ───
-app.post('/api/bot/start', async (req, res) => {
+app.post('/api/bot/start', requireAuth, async (req, res) => {
   if (botRunning) return res.json({ status: 'already_running' });
   botRunning = true;
   addLog('▶ Bot started', 'success');
@@ -559,7 +580,7 @@ app.post('/api/bot/start', async (req, res) => {
   res.json({ status: 'started' });
 });
 
-app.post('/api/bot/stop', (req, res) => {
+app.post('/api/bot/stop', requireAuth, (req, res) => {
   botRunning = false;
   if (botInterval) clearInterval(botInterval);
   addLog('⏹ Bot stopped', 'info');
@@ -585,7 +606,7 @@ app.get('/api/config', (req, res) => {
   });
 });
 
-app.post('/api/config', (req, res) => {
+app.post('/api/config', requireAuth, (req, res) => {
   const c = req.body;
   if (c.equity !== undefined) riskEngine.equity = c.equity;
   if (c.maxDrawdown !== undefined) riskEngine.maxDrawdown = c.maxDrawdown;
@@ -600,7 +621,7 @@ app.post('/api/config', (req, res) => {
 });
 
 // ─── Regime control ───
-app.post('/api/regime/:level', (req, res) => {
+app.post('/api/regime/:level', requireAuth, (req, res) => {
   const level = parseInt(req.params.level);
   if (![0, 1, 2].includes(level)) return res.status(400).json({ error: 'Invalid regime: 0, 1, or 2' });
   riskEngine.regime = level;
@@ -611,7 +632,7 @@ app.post('/api/regime/:level', (req, res) => {
 });
 
 // ─── Reset ───
-app.post('/api/reset', (req, res) => {
+app.post('/api/reset', requireAuth, (req, res) => {
   botRunning = false;
   if (botInterval) clearInterval(botInterval);
   const newEquity = req.body.equity || 100000;
@@ -671,6 +692,7 @@ async function refreshAIPlan() {
       activeStrategy: riskEngine.activeStrategy,
     },
   });
+  db.saveSynthesizerDecision(result);
   db.saveFuturePlan(result);
   db.setState('ai_engine', aiEngine.exportState());
   addLog(`🧠 AI Plan: ${result.final_regime_label} / ${result.final_strategy} (${(result.confidence_overall * 100).toFixed(0)}%)`, 'success');

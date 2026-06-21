@@ -34,11 +34,21 @@
     const API = '';  // Same origin
 
     async function api(path, opts = {}) {
+      const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
+      if (opts.method && opts.method !== 'GET') {
+         headers['x-nexus-key'] = window.localStorage.getItem('nexus_key') || prompt('Enter Admin Key:');
+         if (headers['x-nexus-key']) window.localStorage.setItem('nexus_key', headers['x-nexus-key']);
+      }
       const res = await fetch(`${API}${path}`, {
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         ...opts,
         body: opts.body ? JSON.stringify(opts.body) : undefined,
       });
+      if (res.status === 401) {
+         window.localStorage.removeItem('nexus_key');
+         alert('Invalid Admin Key!');
+         throw new Error('Unauthorized');
+      }
       return res.json();
     }
 

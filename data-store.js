@@ -21,6 +21,7 @@ class DataStore {
       snapshots: path.join(this.dir, 'snapshots.json'),
       future_plans: path.join(this.dir, 'plans.json'),
       learning_logs: path.join(this.dir, 'learning.json'),
+      synthesizer_decisions: path.join(this.dir, 'synthesizer_decisions.json'),
     };
 
     this._trades = this._load(this.files.trades, []);
@@ -32,6 +33,7 @@ class DataStore {
     this._snapshots = this._load(this.files.snapshots, []);
     this._future_plans = this._load(this.files.future_plans, []);
     this._learning_logs = this._load(this.files.learning_logs, []);
+    this._synthesizer_decisions = this._load(this.files.synthesizer_decisions, []);
 
     this._dirty = new Set();
     this._saveTimer = null;
@@ -59,14 +61,15 @@ class DataStore {
           : key === 'equity' ? this._equity
           : key === 'signals' ? this._signals
           : key === 'state' ? this._state
-          : key === 'candles' ? this._candles 
-          : key === 'sentiment' ? this._sentiment
-          : key === 'snapshots' ? this._snapshots
-          : key === 'future_plans' ? this._future_plans
-          : key === 'learning_logs' ? this._learning_logs : null;
+          : key === 'candles' ? this._candles : null;
         if (data !== null) {
           fs.writeFileSync(this.files[key], JSON.stringify(data), 'utf8');
         }
+        if (key === 'sentiment') fs.writeFileSync(this.files.sentiment, JSON.stringify(this._sentiment, null, 2));
+        if (key === 'snapshots') fs.writeFileSync(this.files.snapshots, JSON.stringify(this._snapshots, null, 2));
+        if (key === 'future_plans') fs.writeFileSync(this.files.future_plans, JSON.stringify(this._future_plans, null, 2));
+        if (key === 'learning_logs') fs.writeFileSync(this.files.learning_logs, JSON.stringify(this._learning_logs, null, 2));
+        if (key === 'synthesizer_decisions') fs.writeFileSync(this.files.synthesizer_decisions, JSON.stringify(this._synthesizer_decisions, null, 2));
       } catch (e) { console.error(`Failed to save ${key}:`, e.message); }
     }
     this._dirty.clear();
@@ -125,10 +128,16 @@ class DataStore {
     return this._sentiment.slice(0, limit);
   }
 
-  saveSnapshot(coin, data) {
-    this._snapshots.unshift({ coin, data, timestamp: Date.now() });
-    if (this._snapshots.length > 1000) this._snapshots = this._snapshots.slice(0, 1000);
+  saveSnapshot(snapshot) {
+    this._snapshots.unshift(snapshot);
+    if (this._snapshots.length > 30) this._snapshots = this._snapshots.slice(0, 30);
     this._markDirty('snapshots');
+  }
+
+  saveSynthesizerDecision(decision) {
+    this._synthesizer_decisions.unshift(decision);
+    if (this._synthesizer_decisions.length > 500) this._synthesizer_decisions = this._synthesizer_decisions.slice(0, 500);
+    this._markDirty('synthesizer_decisions');
   }
 
   saveFuturePlan(plan) {

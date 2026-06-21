@@ -84,6 +84,7 @@ YOUR ANALYSIS FRAMEWORK:
 REQUIRED OUTPUT — respond ONLY with this exact JSON structure:
 
 {
+  "confidence_score": <0-100>,
   "regime": <0 for RISK-OFF | 1 for NEUTRAL | 2 for RISK-ON>,
   "regime_label": "<RISK-OFF | NEUTRAL | RISK-ON>",
   "regime_confidence": <0.0 to 1.0>,
@@ -186,6 +187,7 @@ YOUR ANALYSIS FRAMEWORK:
 REQUIRED OUTPUT — respond ONLY with this exact JSON structure:
 
 {
+  "confidence_score": <0-100>,
   "recommended_strategy": "<MONO | DUO | QUAD>",
   "strategy_confidence": <0.0 to 1.0>,
   "strategy_reasoning": "<2-3 sentences explaining why this strategy fits current performance data>",
@@ -249,10 +251,12 @@ YOUR JOB: You have received independent analysis from two AI layers:
 Your task is to reconcile any conflicts between them and produce the final, unified daily trading plan.
 
 CONFLICT RESOLUTION RULES:
-- If regime conflict: macro layer (Groq) wins on regime direction, quant layer (Gemma) wins on position sizing
-- If strategy conflict: defer to quant layer (Gemma) unless macro layer signals extreme risk-off (regime=0), in which case force MONO
-- If coin prioritization conflicts: accept both lists, merge and rank by agreement
-- Always apply the MORE conservative risk parameter if they differ
+- If Gemma confidence is >80, Groq macro cannot override it (quant overrides narrative).
+- If Groq confidence is >90, it forces MONO mode regardless of Gemma.
+- If regime conflict (and no explicit override above): macro layer (Groq) wins on regime direction, quant layer (Gemma) wins on position sizing.
+- If strategy conflict (and no explicit override above): defer to quant layer (Gemma) unless macro layer signals extreme risk-off (regime=0), in which case force MONO.
+- If coin prioritization conflicts: accept both lists, merge and rank by agreement.
+- Always apply the MORE conservative risk parameter if they differ.
 
 GROQ MACRO ANALYSIS:
 ${JSON.stringify(groqOutput, null, 2)}
@@ -462,6 +466,7 @@ class AIEngine {
         () => this.callGroq(buildGroqPrompt(headlines, prices, performanceSummary)),
         'Groq (Macro)',
         {
+          confidence_score: 50,
           regime: 1,
           regime_label: 'NEUTRAL',
           regime_confidence: 0,
@@ -477,6 +482,7 @@ class AIEngine {
         () => this.callGemma(buildGemmaPrompt(tradeStats, riskState, candleSummary, openPositions)),
         'Gemma 4 (Quant)',
         {
+          confidence_score: 50,
           recommended_strategy: 'MONO',
           strategy_confidence: 0,
           strategy_reasoning: 'Gemma unavailable — defaulting to MONO',
@@ -490,11 +496,25 @@ class AIEngine {
     ]);
 
     // ─── STEP 2: Synthesize with Groq (fast) ───
-    const finalPlan = await this.safeCall(
+    let finalPlan = await this.safeCall(
       () => this.callGroq(buildSynthesizerPrompt(groqResult, gemmaResult, currentConfig), 0.2),
       'Synthesizer',
       this.buildFallbackPlan('Synthesizer failed')
     );
+
+    // ─── HARD OVERRIDE ENFORCEMENT ───
+    const groqConfidence = groqResult.confidence_score || 0;
+    const gemmaConfidence = gemmaResult.confidence_score || 0;
+
+    if (gemmaConfidence > 80) {
+      finalPlan.final_strategy = gemmaResult.recommended_strategy || finalPlan.final_strategy;
+      if (finalPlan.strategy_source !== 'gemma') finalPlan.strategy_source = 'gemma_enforced';
+    }
+
+    if (groqConfidence > 90) {
+      finalPlan.final_strategy = 'MONO';
+      finalPlan.strategy_source = 'groq_panic_enforced';
+    }
 
     // ─── STEP 3: Store and return ───
     const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
@@ -532,13 +552,14 @@ class AIEngine {
 
   // ─── GET RISK PARAMS ───
   getCurrentRiskParams() {
-    return this.lastPlan?.final_risk_params ?? {
+    const defaults = {
       kelly_fraction: 0.20,
       per_trade_risk_pct: 1.0,
       portfolio_risk_cap_pct: 4.0,
       stop_multiplier: 2.5,
       min_rr: 2.0,
     };
+    return { ...defaults, ...(this.lastPlan?.final_risk_params || {}) };
   }
 
   // ─── EXPORT STATE ───

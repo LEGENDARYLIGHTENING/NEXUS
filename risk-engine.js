@@ -4,6 +4,8 @@
 // ATR stops, regime overlay, risk parity, group caps, DD brakes
 // ═══════════════════════════════════════════════════════════════
 
+const config = require('./config');
+
 class RiskEngine {
   constructor(config = {}) {
     // ─── CONFIGURABLE PARAMETERS ───
@@ -101,7 +103,7 @@ class RiskEngine {
    *
    * Returns { approved, qty, riskCash, reasons[], ... } or rejection
    */
-  sizePosition(signal) {
+  sizePosition(signal, regimeOverlay = null) {
     const reasons = [];
     const { coin, group, entry, stop, target, winProb, avgWinR, avgLossR } = signal;
 
@@ -112,13 +114,35 @@ class RiskEngine {
     }
 
     // ─── 1. Risk sub-account (bankroll partition) ───
-    const riskEquity = this.equity * this.maxDrawdown;
-    reasons.push(`Risk capital: $${riskEquity.toFixed(0)} (${(this.maxDrawdown * 100)}% × $${this.equity.toFixed(0)})`);
+    const liquidEquity = Math.max(0, this.equity - this.taxReserves - this.tdsLocked);
+    const riskEquity = liquidEquity * this.maxDrawdown;
+    reasons.push(`Risk capital: $${riskEquity.toFixed(0)} (${(this.maxDrawdown * 100)}% × Liquid $${liquidEquity.toFixed(0)})`);
 
     // ─── 2. Kelly layer ───
-    const fk = this.kellyFractional(winProb, avgWinR, avgLossR);
+    let fk = this.kellyFractional(winProb, avgWinR, avgLossR);
+    let W = 1;
+    let n_eff = 0;
+
+    if (config && config.FEATURES && config.FEATURES.USE_BAYESIAN_KELLY) {
+      const closedTrades = this.tradeHistory.filter(t => t.status === 'closed');
+      const wins = closedTrades.filter(t => t.pnl > 0).length;
+      const losses = closedTrades.filter(t => t.pnl <= 0).length;
+      
+      n_eff = wins + losses;
+      const kappa = config.BAYESIAN_KELLY.KAPPA;
+      W = n_eff / (n_eff + kappa);
+      
+      // Cold start edge case: minimum weight
+      W = Math.max(config.BAYESIAN_KELLY.MIN_RISK_FRACTION, W);
+      fk = W * fk;
+      
+      reasons.push(`Bayesian Kelly: n_eff=${n_eff}, W=${W.toFixed(3)}, Adjusted fk=${(fk * 100).toFixed(3)}%`);
+    } else {
+      reasons.push(`Kelly fraction: ${(fk * 100).toFixed(3)}%`);
+    }
+
     let riskCash = fk * riskEquity;
-    reasons.push(`Kelly fraction: ${(fk * 100).toFixed(3)}% → $${riskCash.toFixed(0)}`);
+    reasons.push(`Risk cash: $${riskCash.toFixed(0)}`);
 
     // ─── 3. Hard cap: per-trade (Elder 2%) ───
     const perTradeCap = this.perTradeRiskMax * this.equity;
@@ -188,8 +212,47 @@ class RiskEngine {
     }
 
     const stopDistance = Math.abs(entry - stop);
-    const qty = stopDistance > 0 ? riskCash / stopDistance : 0;
-    const notional = qty * entry;
+    let qty = stopDistance > 0 ? riskCash / stopDistance : 0;
+    let notional = qty * entry;
+    if (config && config.FEATURES && config.FEATURES.USE_DTL_CONSTRAINT) {
+      const dtlOpts = {
+        bufferPct: config.DTL.MIN_LIQUIDATION_BUFFER_PCT,
+        mmRatio: config.DTL.DEFAULT_MAINTENANCE_MARGIN
+      };
+      
+      const dtlResult = this.checkLiquidationDistance(entry, qty, riskCash, signal.direction, dtlOpts);
+      
+      if (dtlResult.capped) {
+        qty = dtlResult.qty;
+        notional = dtlResult.notional;
+        reasons.push(dtlResult.reason);
+      } else {
+        reasons.push(`DTL Check: OK (P_liq: ${dtlResult.pLiq.toFixed(2)})`);
+      }
+    }
+
+    if (config && config.FEATURES && config.FEATURES.USE_REGIME_OVERLAY && regimeOverlay) {
+      const crowdRegime = regimeOverlay.getRegime(coin);
+      
+      if (signal.direction === 'LONG' && crowdRegime === 'EXTREME_LONG') {
+         return { approved: false, reason: 'VETO: Market is EXTREMELY crowded long (Funding + OI)' };
+      }
+      if (signal.direction === 'SHORT' && crowdRegime === 'EXTREME_SHORT') {
+         return { approved: false, reason: 'VETO: Market is EXTREMELY crowded short (Funding + OI)' };
+      }
+      
+      if (signal.direction === 'LONG' && crowdRegime === 'CROWDED_LONG') {
+         qty *= config.REGIME_OVERLAY.SCALE_DOWN_FACTOR;
+         riskCash *= config.REGIME_OVERLAY.SCALE_DOWN_FACTOR;
+         notional = qty * entry;
+         reasons.push(`Scaled down ${(1 - config.REGIME_OVERLAY.SCALE_DOWN_FACTOR)*100}% due to CROWDED_LONG regime.`);
+      } else if (signal.direction === 'SHORT' && crowdRegime === 'CROWDED_SHORT') {
+         qty *= config.REGIME_OVERLAY.SCALE_DOWN_FACTOR;
+         riskCash *= config.REGIME_OVERLAY.SCALE_DOWN_FACTOR;
+         notional = qty * entry;
+         reasons.push(`Scaled down ${(1 - config.REGIME_OVERLAY.SCALE_DOWN_FACTOR)*100}% due to CROWDED_SHORT regime.`);
+      }
+    }
 
     return {
       approved: true,
@@ -204,6 +267,8 @@ class RiskEngine {
       notional,
       rr,
       kellyF: fk,
+      W,
+      n_eff,
       regimeScalar: regScalar,
       currentDD,
       reasons,
@@ -229,11 +294,53 @@ class RiskEngine {
       notional: sized.notional,
       rr: sized.rr,
       kellyF: sized.kellyF,
+      W: sized.W,
+      n_eff: sized.n_eff,
       openedAt: Date.now(),
       status: 'open',
     };
     this.openPositions.push(pos);
     return pos;
+  }
+
+  // ═══════════════════════════════════════════════════════════
+  // PURE RISK FUNCTIONS (Task 2)
+  // ═══════════════════════════════════════════════════════════
+
+  /**
+   * Distance-to-Liquidation (DTL) hard constraint
+   * Pure function to determine if a position's liquidation distance is safe.
+   */
+  checkLiquidationDistance(entry, qty, riskCash, direction, opts) {
+    const { bufferPct, mmRatio } = opts;
+    
+    // Leverage-aware maximum allowed quantity
+    // DTL distance = riskCash/notional - mmRatio >= bufferPct
+    // notional <= riskCash / (bufferPct + mmRatio)
+    const maxQty = riskCash / (entry * (bufferPct + mmRatio));
+    
+    if (qty > maxQty) {
+      const cappedQty = maxQty;
+      const cappedNotional = cappedQty * entry;
+      const pLiq = direction === 'LONG' 
+        ? entry - (riskCash - cappedNotional * mmRatio) / cappedQty
+        : entry + (riskCash - cappedNotional * mmRatio) / cappedQty;
+        
+      return {
+        approved: true,
+        capped: true,
+        qty: cappedQty,
+        notional: cappedNotional,
+        pLiq,
+        reason: `DTL Cap: Max leverage exceeded. Scaled down qty from ${qty.toFixed(4)} to ${cappedQty.toFixed(4)} to maintain ${bufferPct*100}% liquidation buffer.`
+      };
+    }
+    
+    const pLiq = direction === 'LONG' 
+      ? entry - (riskCash - (qty * entry) * mmRatio) / qty
+      : entry + (riskCash - (qty * entry) * mmRatio) / qty;
+
+    return { approved: true, capped: false, qty, notional: qty * entry, pLiq };
   }
 
   /**
@@ -258,7 +365,7 @@ class RiskEngine {
       if (hitStop || hitTarget || trendInvalidReason) {
         const exitType = hitStop ? 'stop' : hitTarget ? 'target' : 'trend_shield';
         const exitPrice = hitStop ? pos.stop : hitTarget ? pos.target : price;
-        const pnl = (exitType === 'target') ? pos.riskCash * pos.rr : (exitType === 'stop') ? -pos.riskCash : (exitPrice - pos.entry) * pos.qty * (isLong ? 1 : -1);
+        const pnl = (exitPrice - pos.entry) * pos.qty * (isLong ? 1 : -1);
         const rResult = pnl / pos.riskCash;
 
         // ─── BINANCE FEES (Round trip) ───
@@ -390,15 +497,23 @@ class RiskEngine {
 
   _computeRSI(closes, period = 14) {
     if (closes.length < period + 1) return 50;
-    const changes = [];
-    for (let i = closes.length - period; i < closes.length; i++) {
-      changes.push(closes[i] - closes[i - 1]);
+    let sumGain = 0, sumLoss = 0;
+    for (let i = 1; i <= period; i++) {
+      const diff = closes[i] - closes[i - 1];
+      if (diff > 0) sumGain += diff;
+      else sumLoss -= diff;
     }
-    const gains = changes.filter(c => c > 0);
-    const losses = changes.filter(c => c < 0).map(Math.abs);
-    const avgGain = gains.length ? gains.reduce((s, v) => s + v, 0) / period : 0;
-    const avgLoss = losses.length ? losses.reduce((s, v) => s + v, 0) / period : 0.001;
-    return 100 - 100 / (1 + avgGain / avgLoss);
+    let avgGain = sumGain / period;
+    let avgLoss = sumLoss / period;
+    for (let i = period + 1; i < closes.length; i++) {
+      const diff = closes[i] - closes[i - 1];
+      const gain = diff > 0 ? diff : 0;
+      const loss = diff < 0 ? -diff : 0;
+      avgGain = (avgGain * (period - 1) + gain) / period;
+      avgLoss = (avgLoss * (period - 1) + loss) / period;
+    }
+    if (avgLoss === 0) return 100;
+    return 100 - (100 / (1 + avgGain / avgLoss));
   }
 
   /**
@@ -688,15 +803,23 @@ class SignalEngine {
    */
   computeRSI(closes, period = 14) {
     if (closes.length < period + 1) return 50;
-    const changes = [];
-    for (let i = closes.length - period; i < closes.length; i++) {
-      changes.push(closes[i] - closes[i - 1]);
+    let sumGain = 0, sumLoss = 0;
+    for (let i = 1; i <= period; i++) {
+      const diff = closes[i] - closes[i - 1];
+      if (diff > 0) sumGain += diff;
+      else sumLoss -= diff;
     }
-    const gains = changes.filter(c => c > 0);
-    const losses = changes.filter(c => c < 0).map(Math.abs);
-    const avgGain = gains.length ? gains.reduce((s, v) => s + v, 0) / period : 0;
-    const avgLoss = losses.length ? losses.reduce((s, v) => s + v, 0) / period : 0.001;
-    return 100 - 100 / (1 + avgGain / avgLoss);
+    let avgGain = sumGain / period;
+    let avgLoss = sumLoss / period;
+    for (let i = period + 1; i < closes.length; i++) {
+      const diff = closes[i] - closes[i - 1];
+      const gain = diff > 0 ? diff : 0;
+      const loss = diff < 0 ? -diff : 0;
+      avgGain = (avgGain * (period - 1) + gain) / period;
+      avgLoss = (avgLoss * (period - 1) + loss) / period;
+    }
+    if (avgLoss === 0) return 100;
+    return 100 - (100 / (1 + avgGain / avgLoss));
   }
 
   /**
