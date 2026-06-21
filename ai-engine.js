@@ -354,12 +354,15 @@ class AIEngine {
   async callGroq(prompt, temperature = 0.3) {
     if (!this.groqApiKey) throw new Error('GROQ_API_KEY not set');
 
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15000);
     const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${this.groqApiKey}`,
         'Content-Type': 'application/json',
       },
+      signal: controller.signal,
       body: JSON.stringify({
         model: this.groqModel,
         messages: [{ role: 'user', content: prompt }],
@@ -368,6 +371,7 @@ class AIEngine {
         response_format: { type: 'json_object' },
       }),
     });
+    clearTimeout(timeout);
 
     if (!res.ok) {
       const err = await res.text();
@@ -384,11 +388,14 @@ class AIEngine {
   async callGemma(prompt, temperature = 0.2) {
     if (!this.gemmaApiKey) throw new Error('GEMMA_API_KEY not set');
 
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15000);
     const res = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${this.gemmaModel}:generateContent?key=${this.gemmaApiKey}`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           contents: [{ parts: [{ text: prompt }] }],
           generationConfig: {
@@ -399,6 +406,7 @@ class AIEngine {
         }),
       }
     );
+    clearTimeout(timeout);
 
     if (!res.ok) {
       const err = await res.text();
@@ -409,8 +417,13 @@ class AIEngine {
     const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
     if (!text) throw new Error('Gemma returned empty response');
 
-    // Strip any accidental markdown fences
-    const clean = text.replace(/```json|```/g, '').trim();
+    // Robust JSON extraction
+    const startIndex = text.indexOf('{');
+    const endIndex = text.lastIndexOf('}');
+    if (startIndex === -1 || endIndex === -1) {
+      throw new Error(`Invalid JSON format from Gemma: ${text.substring(0, 50)}...`);
+    }
+    const clean = text.substring(startIndex, endIndex + 1);
     return JSON.parse(clean);
   }
 
