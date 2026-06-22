@@ -432,19 +432,19 @@
               {futurePlan && (
                 <div style={{...S.card, borderLeft:'4px solid var(--purple)', marginBottom:20}}>
                   <div style={{...S.row, justifyContent:'space-between'}}>
-                    <div style={S.cardTitle}>Gemma: Bulletproof Strategy for Tomorrow</div>
-                    <span style={S.badge('var(--purple)')}>CONFIDENCE: {futurePlan.confidence}%</span>
+                    <div style={S.cardTitle}>Synthesized Strategy for Tomorrow</div>
+                    <span style={S.badge('var(--purple)')}>CONFIDENCE: {Math.round((futurePlan.confidence_overall || 0) * 100)}%</span>
                   </div>
-                  <div style={{marginTop:12, fontSize:15, fontWeight:600, color:'var(--purple)'}}>Plan: {futurePlan.plan}</div>
+                  <div style={{marginTop:12, fontSize:15, fontWeight:600, color:'var(--purple)'}}>Plan: {futurePlan['24h_outlook'] || 'No outlook provided'}</div>
                   <div style={{marginTop:10, fontSize:12, lineHeight:1.6, background:'var(--surface2)', padding:12, borderRadius:4}}>
-                    <strong style={{color:'var(--accent)'}}>Self-Correction / Reasoning:</strong> {futurePlan.reasoning}
+                    <strong style={{color:'var(--accent)'}}>AI Edge / Reasoning:</strong> {futurePlan.ai_edge_today || 'None'}
                   </div>
                   <div style={{marginTop:10, fontSize:11, color:'var(--text2)', display:'grid', gridTemplateColumns:'1fr 1fr', gap:10}}>
                     <div style={{padding:8, background:'#ef444408', borderRadius:4}}>
-                      <strong style={{color:'var(--red)'}}>Precautions/Filters:</strong> {futurePlan.precautions}
+                      <strong style={{color:'var(--red)'}}>Macro Alerts:</strong> {(futurePlan.macro_alerts_active || []).join(' | ') || 'None'}
                     </div>
                     <div style={{padding:8, background:'#22c55e08', borderRadius:4}}>
-                      <strong style={{color:'var(--green)'}}>Risk Advice:</strong> {futurePlan.advice}
+                      <strong style={{color:'var(--green)'}}>Risk Setup:</strong> Regime: {futurePlan.final_regime_label} | Mode: {futurePlan.final_strategy} | Port. Risk: {futurePlan.final_risk_params?.portfolio_risk_cap_pct}%
                     </div>
                   </div>
                 </div>
