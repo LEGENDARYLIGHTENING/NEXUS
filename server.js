@@ -315,11 +315,14 @@ function _botTickInner() {
       if (prev > 0) {
         const pct = (cur - prev) / prev * 100;
         if (Math.abs(pct) >= 1.5) {
-          db.saveSnapshot(coin.id, {
-            price: cur, pctChange: pct,
-            sentimentScore: (currentSentiment[coin.id] || {}).score || 0,
-            sentimentText: (currentSentiment[coin.id] || {}).text || 'Neutral',
-            timestamp: Date.now()
+          db.saveSnapshot({
+            coin: coin.id,
+            data: {
+              price: cur, pctChange: pct,
+              sentimentScore: (currentSentiment[coin.id] || {}).score || 0,
+              sentimentText: (currentSentiment[coin.id] || {}).text || 'Neutral',
+              timestamp: Date.now()
+            }
           });
           harvestTrainingData(coin.id, pct > 0 ? 'BOUNCE' : 'DROP', {
             pnl: pct, direction: pct > 0 ? 'UP' : 'DOWN', reason: 'volatility_spike'

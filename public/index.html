@@ -573,9 +573,9 @@
                         {snapshots.map((s,i) => (
                           <tr key={i}>
                             <td style={S.td}><span style={{fontWeight:700}}>{s.coin}</span></td>
-                            <td style={S.td}><span style={S.badge(s.data.pctChange > 0 ? 'var(--green)' : 'var(--red)')}>{s.data.pctChange.toFixed(2)}%</span></td>
-                            <td style={S.td}>${s.data.price?.toFixed(2)}</td>
-                            <td style={{...S.td, fontSize:10, color:'var(--text2)'}}>{s.data.sentimentText}</td>
+                            <td style={S.td}><span style={S.badge(s.data?.pctChange > 0 ? 'var(--green)' : 'var(--red)')}>{s.data?.pctChange?.toFixed(2) || '0.00'}%</span></td>
+                            <td style={S.td}>${s.data?.price?.toFixed(2) || '0.00'}</td>
+                            <td style={{...S.td, fontSize:10, color:'var(--text2)'}}>{s.data?.sentimentText || 'Unknown'}</td>
                           </tr>
                         ))}
                       </tbody>
