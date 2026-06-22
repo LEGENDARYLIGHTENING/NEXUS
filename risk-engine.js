@@ -487,10 +487,10 @@ class RiskEngine {
     const closes = candles.map(c => c[4]);
     const rsi = this._computeRSI(closes); // We'll need access to RSI or pass it in
 
-    // EXIT LONG if RSI drops below 40 (momentum collapse)
-    if (pos.direction === 'LONG' && rsi < 40) return 'TREND_REVERSAL_DOWN';
-    // EXIT SHORT if RSI rises above 60 (momentum spike)
-    if (pos.direction === 'SHORT' && rsi > 60) return 'TREND_REVERSAL_UP';
+    // EXIT LONG if RSI rises above 60 (mean reverted)
+    if (pos.direction === 'LONG' && rsi > 60) return 'TREND_REVERSAL_UP';
+    // EXIT SHORT if RSI drops below 40 (mean reverted)
+    if (pos.direction === 'SHORT' && rsi < 40) return 'TREND_REVERSAL_DOWN';
 
     return null;
   }
@@ -840,10 +840,10 @@ class SignalEngine {
     const closes = candles.map(c => c[4]);
     const lastClose = closes[closes.length - 1];
 
-    // TIER 1: MONO (RSI momentum — trend-following, not reversal)
-    // LONG when RSI breaks above 55 (momentum up), SHORT when below 45 (momentum down).
+    // TIER 1: MONO (RSI momentum — mean-reversion / pullback buying)
+    // LONG when RSI drops below 45 (oversold dip), SHORT when above 55 (overbought rip).
     const rsi = this.computeRSI(closes);
-    const signalMono = (rsi > 55) ? 'LONG' : (rsi < 45) ? 'SHORT' : null;
+    const signalMono = (rsi < 45) ? 'LONG' : (rsi > 55) ? 'SHORT' : null;
 
     // TIER 2: DUO (RSI + SMA trend filter)
     const sma20 = this.computeSMA(closes, 20);
