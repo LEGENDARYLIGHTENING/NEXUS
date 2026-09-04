@@ -117,23 +117,40 @@ function addLog(msg, type = 'info') {
  * Fetch historical klines (candles) from Binance REST API
  */
 async function fetchKlines(symbol, interval = '1h', limit = 100) {
-  try {
-    const url = `${BINANCE_REST}/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`;
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    return data.map(k => [
-      k[0],           // timestamp
-      parseFloat(k[1]), // open
-      parseFloat(k[2]), // high
-      parseFloat(k[3]), // low
-      parseFloat(k[4]), // close
-      parseFloat(k[5]), // volume
-    ]);
-  } catch (err) {
-    addLog(`Failed to fetch klines for ${symbol}: ${err.message}`, 'error');
-    return null;
+  const endpoints = [
+    `${BINANCE_REST}/klines`,
+    'https://api1.binance.com/api/v3/klines',
+    'https://api2.binance.com/api/v3/klines',
+    'https://api3.binance.com/api/v3/klines',
+    'https://data-api.binance.vision/api/v3/klines'
+  ];
+  for (const base of endpoints) {
+    try {
+      const url = `${base}?symbol=${symbol}&interval=${interval}&limit=${limit}`;
+      const res = await fetch(url, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          'Accept': 'application/json'
+        }
+      });
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (Array.isArray(data) && data.length > 0) {
+        return data.map(k => [
+          k[0],           // timestamp
+          parseFloat(k[1]), // open
+          parseFloat(k[2]), // high
+          parseFloat(k[3]), // low
+          parseFloat(k[4]), // close
+          parseFloat(k[5]), // volume
+        ]);
+      }
+    } catch (err) {
+      // Try next endpoint
+    }
   }
+  addLog(`Failed to fetch klines for ${symbol} across all endpoints`, 'error');
+  return null;
 }
 
 /**
