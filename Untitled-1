@@ -1,0 +1,3 @@
+# 
+
+{"equity":100000,"maxDrawdown":0.25,"kellyFraction":0.2,"perTradeRiskMax":0.0002,"portRiskMax":0.0006,"ddBrakeLevel":0.1,"ddKillLevel":0.2,"minRR":2,"groupCaps":{"majors":0.04,"L1":0.03,"AI":0.025,"DeFi":0.02},"regime":2,"coins":[{"id":"BTC","symbol":"BTCUSDT","group":"majors"},{"id":"ETH","symbol":"ETHUSDT","group":"majors"},{"id":"SOL","symbol":"SOLUSDT","group":"L1"},{"id":"RNDR","symbol":"RNDRUSDT","group":"AI"},{"id":"FET","symbol":"FETUSDT","group":"AI"},{"id":"TAO","symbol":"TAOUSDT","group":"AI"},{"id":"AVAX","symbol":"AVAXUSDT","group":"L1"},{"id":"AAVE","symbol":"AAVEUSDT","group":"DeFi"}]}

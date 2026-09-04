@@ -335,7 +335,7 @@ class AIEngine {
   constructor(config = {}) {
     this.groqApiKey = config.groqApiKey || process.env.GROQ_API_KEY;
     this.gemmaApiKey = config.gemmaApiKey || process.env.GEMMA_API_KEY; // Google AI Studio
-    this.groqModel = config.groqModel || 'llama-3.3-70b-versatile';
+    this.groqModel = config.groqModel || 'groq/compound';
     this.gemmaModel = config.gemmaModel || 'gemma-4-31b-it';
     this.lastPlan = null;
     this.lastPlanAt = null;
@@ -355,7 +355,7 @@ class AIEngine {
     if (!this.groqApiKey) throw new Error('GROQ_API_KEY not set');
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 15000);
+    const timeout = setTimeout(() => controller.abort(), 30000);
     const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
       method: 'POST',
       headers: {
@@ -389,7 +389,7 @@ class AIEngine {
     if (!this.gemmaApiKey) throw new Error('GEMMA_API_KEY not set');
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 15000);
+    const timeout = setTimeout(() => controller.abort(), 45000);
     const res = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${this.gemmaModel}:generateContent?key=${this.gemmaApiKey}`,
       {
@@ -414,7 +414,9 @@ class AIEngine {
     }
 
     const data = await res.json();
-    const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+    const parts = data.candidates?.[0]?.content?.parts || [];
+    const textPart = parts.find(p => !p.thought && p.text) || parts[parts.length - 1];
+    const text = textPart?.text;
     if (!text) throw new Error('Gemma returned empty response');
 
     // Robust JSON extraction

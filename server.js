@@ -21,7 +21,7 @@ const COINS = [
   { id: 'BTC', symbol: 'BTCUSDT', group: 'majors' },
   { id: 'ETH', symbol: 'ETHUSDT', group: 'majors' },
   { id: 'SOL', symbol: 'SOLUSDT', group: 'L1' },
-  { id: 'RNDR', symbol: 'RNDRUSDT', group: 'AI' },
+  { id: 'RENDER', symbol: 'RENDERUSDT', group: 'AI' },
   { id: 'FET', symbol: 'FETUSDT', group: 'AI' },
   { id: 'TAO', symbol: 'TAOUSDT', group: 'AI' },
   { id: 'AVAX', symbol: 'AVAXUSDT', group: 'L1' },

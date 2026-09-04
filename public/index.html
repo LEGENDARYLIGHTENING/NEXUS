@@ -177,7 +177,7 @@
       }, []);
 
       const fetchCandles = useCallback(async () => {
-        const coins = ['BTC','ETH','SOL','RNDR','FET','TAO','AVAX','AAVE'];
+        const coins = ['BTC','ETH','SOL','RENDER','FET','TAO','AVAX','AAVE'];
         const results = {};
         for (const c of coins) {
           try { results[c] = await api(`/api/candles/${c}`); } catch(e) {}
