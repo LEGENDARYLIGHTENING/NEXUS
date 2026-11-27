@@ -1,9 +1,9 @@
 module.exports = {
   // V2 Feature Flags
   FEATURES: {
-    USE_BAYESIAN_KELLY: false,
-    USE_DTL_CONSTRAINT: false,
-    USE_REGIME_OVERLAY: false,
+    USE_BAYESIAN_KELLY: true,
+    USE_DTL_CONSTRAINT: true,
+    USE_REGIME_OVERLAY: true,
     USE_CONFIDENCE_WEIGHTING: false,
   },
   

@@ -100,7 +100,13 @@ let candleCache = {};  // { coinId: [ [ts, o, h, l, c, v], ... ] }
 let botRunning = false;
 let botInterval = null;
 let wsConnection = null;
+let wsReconnectTimer = null;
 let logs = [];
+let lastOverlayPoll = 0;
+const snapshotCooldowns = {}; // { coinId: timestamp }
+const SNAPSHOT_COOLDOWN_MS = 15 * 60 * 1000;
+const researchCooldowns = {}; // { coinId: timestamp } prevent 60s re-entry loops on stopped research trades
+const RESEARCH_COOLDOWN_MS = 4 * 60 * 60 * 1000;
 
 function addLog(msg, type = 'info') {
   const entry = { msg, type, ts: Date.now() };
@@ -227,7 +233,12 @@ function connectBinanceWS() {
 
     wsConnection.on('close', () => {
       addLog('Binance WS disconnected — reconnecting in 5s...', 'warn');
-      setTimeout(connectBinanceWS, 5000);
+      if (!wsReconnectTimer) {
+        wsReconnectTimer = setTimeout(() => {
+          wsReconnectTimer = null;
+          connectBinanceWS();
+        }, 5000);
+      }
     });
 
     wsConnection.on('error', (err) => {
@@ -235,7 +246,12 @@ function connectBinanceWS() {
     });
   } catch (err) {
     addLog(`Failed to connect Binance WS: ${err.message}`, 'error');
-    setTimeout(connectBinanceWS, 10000);
+    if (!wsReconnectTimer) {
+      wsReconnectTimer = setTimeout(() => {
+        wsReconnectTimer = null;
+        connectBinanceWS();
+      }, 10000);
+    }
   }
 }
 
@@ -255,8 +271,11 @@ function botTick() {
 function _botTickInner() {
   if (!botRunning) return;
 
-  // Poll binance for OI/Funding
-  regimeOverlay.pollBinance(COINS).catch(err => console.error(err));
+  // Poll Binance Futures for OI/Funding every 5 minutes
+  if (Date.now() - lastOverlayPoll >= 5 * 60 * 1000) {
+    lastOverlayPoll = Date.now();
+    regimeOverlay.pollBinance(COINS).catch(err => console.error(err));
+  }
 
   // ─── 0. Daily Reset ───
   const today = new Date().toDateString();
@@ -279,18 +298,28 @@ function _botTickInner() {
   // Apply AI-recommended risk params (only if plan exists with confidence)
   const aiParams = aiEngine.getCurrentRiskParams();
   if (aiEngine.lastPlan && aiEngine.lastPlan.confidence_overall > 0) {
-    riskEngine.kellyFraction = aiParams.kelly_fraction || riskEngine.kellyFraction || 0.20;
-    
-    // Scale decimal formats (e.g. 0.02) to percentage format (e.g. 2) if necessary
-    let perTrade = aiParams.per_trade_risk_pct || (riskEngine.perTradeRiskMax * 100) || 1.0;
-    if (perTrade < 0.2) perTrade *= 100;
-    riskEngine.perTradeRiskMax = perTrade / 100;
+    const rawKelly = Number(aiParams.kelly_fraction);
+    if (Number.isFinite(rawKelly) && rawKelly > 0) {
+      riskEngine.kellyFraction = Math.min(0.50, Math.max(0.05, rawKelly));
+    }
 
-    let portRisk = aiParams.portfolio_risk_cap_pct || (riskEngine.portRiskMax * 100) || 4.0;
-    if (portRisk < 0.6) portRisk *= 100;
-    riskEngine.portRiskMax = portRisk / 100;
+    // Scale decimal formats (e.g. 0.02) to percentage format (e.g. 2) and clamp within safe bounds
+    let perTrade = Number(aiParams.per_trade_risk_pct);
+    if (Number.isFinite(perTrade) && perTrade > 0) {
+      if (perTrade <= 0.1) perTrade *= 100;
+      riskEngine.perTradeRiskMax = Math.min(0.05, Math.max(0.0025, perTrade / 100));
+    }
 
-    riskEngine.minRR = aiParams.min_rr || riskEngine.minRR || 2.0;
+    let portRisk = Number(aiParams.portfolio_risk_cap_pct);
+    if (Number.isFinite(portRisk) && portRisk > 0) {
+      if (portRisk <= 0.3) portRisk *= 100;
+      riskEngine.portRiskMax = Math.min(0.15, Math.max(0.01, portRisk / 100));
+    }
+
+    const rawMinRR = Number(aiParams.min_rr);
+    if (Number.isFinite(rawMinRR) && rawMinRR > 0) {
+      riskEngine.minRR = Math.min(5.0, Math.max(1.5, rawMinRR));
+    }
   }
 
   // AI avoid list
@@ -310,6 +339,14 @@ function _botTickInner() {
     );
     // Harvest training data from closed trades
     harvestTrainingData(trade.coin, pnl > 0 ? 'SUCCESS' : 'FAILURE', trade);
+    // Log self-correction feedback for AI learning tab
+    db.saveLearningLog({
+      status: pnl > 0 ? 'SUCCESS' : 'FAILURE',
+      coin: trade.coin,
+      source: trade.source || 'TECHNICAL',
+      rResult: r,
+      evaluation: `${trade.coin} ${trade.direction} (${trade.source || 'TECHNICAL'}) closed via ${trade.reason || 'exit'} at ${r >= 0 ? '+' : ''}${r.toFixed(2)}R (${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}).`
+    });
   }
 
   // ─── 3. Update trailing stops ───
@@ -332,19 +369,23 @@ function _botTickInner() {
       if (prev > 0) {
         const pct = (cur - prev) / prev * 100;
         if (Math.abs(pct) >= 1.5) {
-          db.saveSnapshot({
-            coin: coin.id,
-            data: {
-              price: cur, pctChange: pct,
-              sentimentScore: (currentSentiment[coin.id] || {}).score || 0,
-              sentimentText: (currentSentiment[coin.id] || {}).text || 'Neutral',
-              timestamp: Date.now()
-            }
-          });
+          const now = Date.now();
+          if (!snapshotCooldowns[coin.id] || (now - snapshotCooldowns[coin.id]) >= SNAPSHOT_COOLDOWN_MS) {
+            snapshotCooldowns[coin.id] = now;
+            db.saveSnapshot({
+              coin: coin.id,
+              data: {
+                price: cur, pctChange: pct,
+                sentimentScore: (currentSentiment[coin.id] || {}).score || 0,
+                sentimentText: (currentSentiment[coin.id] || {}).text || 'Neutral',
+                timestamp: now
+              }
+            });
+            addLog(`[AI] Marked ${coin.id} volatility (${pct.toFixed(1)}%)`, 'info');
+          }
           harvestTrainingData(coin.id, pct > 0 ? 'BOUNCE' : 'DROP', {
             pnl: pct, direction: pct > 0 ? 'UP' : 'DOWN', reason: 'volatility_spike'
           });
-          addLog(`[AI] Marked ${coin.id} volatility (${pct.toFixed(1)}%)`, 'info');
         }
       }
     }
@@ -360,13 +401,21 @@ function _botTickInner() {
     const result = signalEngine.evaluate(coin.id, coin.group, candles);
     if (!result) continue;
 
-    // Record battle stats
+    // Record battle stats with live price/ATR context for virtual trade settlement
     if (result.results) {
-      riskEngine.updateBattleStats(result.results);
+      riskEngine.updateBattleStats(result.results, {
+        coin: coin.id,
+        atr: atrValues[coin.id] || result.atr || 0,
+        prices: livePrices,
+      });
     }
 
     if (result.rejected) {
-      db.saveSignal({ coin: coin.id, group: coin.group, timestamp: Date.now(), qualityScore: result.qualityScore }, false, result.rejectReason);
+      db.saveSignal({
+        coin: coin.id, group: coin.group, direction: result.direction,
+        entry: result.entry, stop: result.stop, rsi: result.rsi,
+        timestamp: Date.now(), qualityScore: result.qualityScore
+      }, false, result.rejectReason);
       continue;
     }
 
@@ -395,11 +444,15 @@ function _botTickInner() {
   // ─── 5. Research signals from AI Plan ───
   const plan = aiEngine.lastPlan;
   if (plan && plan.coins_to_watch_today && plan.confidence_overall > 0.3) {
+    const now = Date.now();
     for (const watch of plan.coins_to_watch_today) {
-      const coin = COINS.find(c => c.id === watch.coin);
+      const watchCoinId = watch.coin === 'RNDR' ? 'RENDER' : watch.coin;
+      const coin = COINS.find(c => c.id === watchCoinId);
       if (!coin) continue;
+      if (avoidCoins.has(coin.id) || avoidCoins.has(watch.coin)) continue;
       if (riskEngine.openPositions.some(p => p.coin === coin.id)) continue;
       if (watch.signal_quality === 'low') continue;
+      if (researchCooldowns[coin.id] && (now - researchCooldowns[coin.id]) < RESEARCH_COOLDOWN_MS) continue;
 
       let direction = null;
       if (watch.bias === 'long') direction = 'LONG';
@@ -419,13 +472,14 @@ function _botTickInner() {
         atr, price: lastPrice,
         winProb: Math.min(0.70, (plan.confidence_overall * 0.6) + 0.2),
         avgWinR: 3.0, avgLossR: 1.0,
-        timestamp: Date.now(), source: 'RESEARCH'
+        timestamp: now, source: 'RESEARCH'
       };
 
       const sized = riskEngine.sizePosition(resSignal, regimeOverlay);
       if (sized.approved) {
         const pos = riskEngine.openPosition(sized);
         if (pos) {
+          researchCooldowns[coin.id] = now;
           db.saveTrade(pos);
           db.saveSignal(resSignal, true);
           addLog(`🚀 [RESEARCH] ${pos.coin} ${pos.direction} (AI: ${(plan.confidence_overall * 100).toFixed(0)}%)`, 'success');
@@ -584,19 +638,20 @@ app.get('/api/ai/learning', (req, res) => {
 });
 
 // ─── Bot control ───
-app.post('/api/bot/start', requireAuth, async (req, res) => {
-  if (botRunning) return res.json({ status: 'already_running' });
+function startBotLoop() {
+  if (botRunning) return false;
   botRunning = true;
   addLog('▶ Bot started', 'success');
-
-  // Refresh candle data
-  await initCandleCache();
-
-  // Run tick every 60 seconds (1-hour candles, check every minute)
+  if (botInterval) clearInterval(botInterval);
   botInterval = setInterval(botTick, 60 * 1000);
-  // Run first tick immediately
   botTick();
+  return true;
+}
 
+app.post('/api/bot/start', requireAuth, async (req, res) => {
+  if (botRunning) return res.json({ status: 'already_running' });
+  await initCandleCache();
+  startBotLoop();
   res.json({ status: 'started' });
 });
 
@@ -656,13 +711,9 @@ app.post('/api/reset', requireAuth, (req, res) => {
   botRunning = false;
   if (botInterval) clearInterval(botInterval);
   const newEquity = req.body.equity || 100000;
-  riskEngine.equity = newEquity;
-  riskEngine.peakEquity = newEquity;
-  riskEngine.openPositions = [];
-  riskEngine.tradeHistory = [];
-  riskEngine.pnlHistory = [];
-  riskEngine.equityHistory = [{ equity: newEquity, timestamp: Date.now() }];
-  riskEngine.consecutiveLosses = 0;
+  riskEngine.reset(newEquity);
+  Object.keys(researchCooldowns).forEach(k => delete researchCooldowns[k]);
+  Object.keys(snapshotCooldowns).forEach(k => delete snapshotCooldowns[k]);
   logs = [];
   db.setState('risk_engine', riskEngine.exportState());
   addLog(`🔄 Full reset to $${newEquity}`, 'info');
@@ -754,12 +805,30 @@ async function start() {
     }
   }, 4 * 60 * 60 * 1000); // Check every 4 hours, only refresh if stale
 
+  // Auto-start bot loop on startup unless explicitly disabled
+  if (process.env.AUTO_START_BOT !== 'false') {
+    startBotLoop();
+  }
+
   // Start server
   app.listen(PORT, '0.0.0.0', () => {
     addLog(`Nexus Observatory v2.0 running on port ${PORT}`, 'success');
     console.log(`\n  Dashboard: http://localhost:${PORT}\n`);
   });
 }
+
+function shutdown(signal) {
+  addLog(`Received ${signal} — flushing state before exit`, 'info');
+  botRunning = false;
+  if (botInterval) clearInterval(botInterval);
+  db.setState('risk_engine', riskEngine.exportState());
+  db.setState('ai_engine', aiEngine.exportState());
+  db.close();
+  process.exit(0);
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
 
 start().catch(err => {
   console.error('Startup failed:', err);

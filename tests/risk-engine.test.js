@@ -1,4 +1,4 @@
-const { RiskEngine } = require('../risk-engine');
+const { RiskEngine, SignalEngine } = require('../risk-engine');
 const config = require('../config');
 
 describe('Task 1: Bayesian-shrinkage Kelly sizing', () => {
@@ -76,5 +76,133 @@ describe('Task 1: Bayesian-shrinkage Kelly sizing', () => {
     expect(bayesianSized.W).toBeCloseTo(0.1667, 3);
     expect(bayesianSized.riskCash).toBeLessThan(flatSized.riskCash);
     expect(bayesianSized.riskCash).toBeCloseTo(1562.5 * (5/30), 2);
+  });
+});
+
+describe('Bug fixes: RiskEngine & SignalEngine integrity', () => {
+  test('Fortress baseBudget defaults to initial equity and state round-trip preserves fields & migrates RNDR', () => {
+    const engine = new RiskEngine({ equity: 100000 });
+    expect(engine.baseBudget).toBe(100000);
+    expect(engine.tdsRate).toBe(0);
+
+    engine.taxReserves = 300;
+    engine.tdsLocked = 50;
+    engine.totalFeesPaid = 12;
+    engine.fortressState = 'HOUSE_MONEY';
+    engine.openPositions.push({ coin: 'RNDR', group: 'AI', direction: 'LONG', entry: 7, stop: 6.5, target: 8, qty: 100, riskCash: 50, notional: 700, status: 'open' });
+
+    const exported = engine.exportState();
+    const restored = new RiskEngine();
+    restored.importState(exported);
+
+    expect(restored.taxReserves).toBe(300);
+    expect(restored.tdsLocked).toBe(50);
+    expect(restored.totalFeesPaid).toBe(12);
+    expect(restored.fortressState).toBe('HOUSE_MONEY');
+    expect(restored.baseBudget).toBe(100000);
+    expect(restored.openPositions[0].coin).toBe('RENDER');
+  });
+
+  test('liquidEquity does not double-count TDS and uses liquidEquity for caps', () => {
+    config.FEATURES.USE_BAYESIAN_KELLY = false;
+    config.FEATURES.USE_DTL_CONSTRAINT = false;
+    config.FEATURES.USE_REGIME_OVERLAY = false;
+
+    const engine = new RiskEngine({ equity: 100000, tdsRate: 0.01 });
+    engine.taxReserves = 10000;
+    engine.tdsLocked = 5000; // already deducted from equity on close
+
+    const sized = engine.sizePosition({
+      coin: 'BTC',
+      group: 'majors',
+      direction: 'LONG',
+      entry: 50000,
+      stop: 48000,
+      target: 56000,
+      winProb: 0.6,
+      avgWinR: 2.0,
+      avgLossR: 1.0,
+    });
+
+    // liquidEquity = 100000 - 10000 = 90000 (not 85000), perTradeCap = 2% * 90000 = 1800
+    expect(sized.approved).toBe(true);
+    expect(sized.riskCash).toBeCloseTo(1800, 2);
+  });
+
+  test('updateBattleStats never produces NaN and settles virtual positions', () => {
+    const engine = new RiskEngine({ equity: 100000 });
+    engine.updateBattleStats({ MONO: { signal: true }, DUO: { signal: false }, QUAD: { signal: false } });
+    expect(Number.isNaN(engine.virtualStats.MONO.pnl)).toBe(false);
+    expect(engine.virtualStats.MONO.pnl).toBe(0);
+
+    // Virtual trade open and hit target
+    engine.updateBattleStats(
+      { MONO: { signal: true, direction: 'LONG' } },
+      { coin: 'BTC', atr: 100, prices: { BTC: 50000 } }
+    );
+    engine.updateBattleStats(
+      { MONO: { signal: false } },
+      { coin: 'BTC', atr: 100, prices: { BTC: 50600 } }
+    );
+    expect(engine.virtualStats.MONO.trades).toBe(1);
+    expect(engine.virtualStats.MONO.wins).toBe(1);
+    expect(engine.virtualStats.MONO.pnl).toBeCloseTo(200, 2);
+  });
+
+  test('SignalEngine MONO pullback LONG does not get penalized to 0 momentum points and trend shield holds winners above RSI 60', () => {
+    const sig = new SignalEngine();
+    // Build 60 hourly candles: uptrend then pullback so RSI < 45
+    const candles = [];
+    let price = 100;
+    for (let i = 0; i < 50; i++) {
+      price += 0.8;
+      candles.push([i * 3600000, price - 0.5, price + 0.6, price - 0.7, price, 1000]);
+    }
+    for (let i = 50; i < 60; i++) {
+      price -= 1.4;
+      candles.push([i * 3600000, price + 0.5, price + 0.7, price - 0.6, price, 1800]);
+    }
+
+    const closes = candles.map(c => c[4]);
+    const rsi = sig.computeRSI(closes);
+    expect(rsi).toBeLessThan(45);
+
+    const score = sig.scoreSignal('LONG', candles, { score: 0.5 });
+    expect(score.breakdown.momentum).toBe(20);
+
+    // Trend shield should NOT exit LONG when RSI rises to 62 (winner running)
+    const engine = new RiskEngine();
+    const bullCandles = Array.from({ length: 30 }, (_, i) => [i, 100 + i, 101 + i, 99 + i, 100 + i, 1000]);
+    expect(engine.checkTrendInvalidation({ direction: 'LONG' }, bullCandles)).toBeNull();
+  });
+
+  test('source propagates through sizePosition/openPosition and reset() clears all accounting state', () => {
+    config.FEATURES.USE_BAYESIAN_KELLY = false;
+    config.FEATURES.USE_DTL_CONSTRAINT = false;
+    config.FEATURES.USE_REGIME_OVERLAY = false;
+
+    const engine = new RiskEngine({ equity: 100000 });
+    const sized = engine.sizePosition({
+      coin: 'ETH', group: 'majors', direction: 'LONG', source: 'RESEARCH',
+      entry: 2000, stop: 1900, target: 2300, winProb: 0.6, avgWinR: 2, avgLossR: 1,
+    });
+    const pos = engine.openPosition(sized);
+    expect(pos.source).toBe('RESEARCH');
+
+    engine.taxReserves = 500;
+    engine.tdsLocked = 100;
+    engine.totalFeesPaid = 25;
+    engine.fortressState = 'HOUSE_MONEY';
+    engine.safeVault = 1000;
+    engine.reset(50000);
+
+    expect(engine.equity).toBe(50000);
+    expect(engine.baseBudget).toBe(50000);
+    expect(engine.openPositions).toHaveLength(0);
+    expect(engine.taxReserves).toBe(0);
+    expect(engine.tdsLocked).toBe(0);
+    expect(engine.totalFeesPaid).toBe(0);
+    expect(engine.fortressState).toBe('INITIAL');
+    expect(engine.safeVault).toBe(0);
   });
 });

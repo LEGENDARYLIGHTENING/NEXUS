@@ -45,11 +45,12 @@ class RiskEngine {
     this.lastResetDate = new Date().toDateString();
 
     this.taxReserves = 0;       // Estimated 30% Indian tax on gains
-    this.tdsLocked = 0;         // 1% TDS deducted at source
+    this.tdsLocked = 0;         // Cumulative 1% TDS deducted (when tdsRate > 0)
+    this.tdsRate = config.tdsRate !== undefined ? config.tdsRate : 0; // 0 for futures/perps; 0.01 for spot TDS
     this.totalFeesPaid = 0;     // Cumulative Binance fees (0.075% BNB rate)
 
-    // ─── FORTRESS & HYBRID COMPOUNDER (10k INR / $120) ───
-    this.baseBudget = 120;
+    // ─── FORTRESS & HYBRID COMPOUNDER ───
+    this.baseBudget = config.baseBudget !== undefined ? config.baseBudget : this.equity;
     this.withdrawn = config.withdrawn || false;
     this.fortressState = config.fortressState || 'INITIAL'; // INITIAL, HOUSE_MONEY, ROI_COMPLETE
     this.safeVault = config.safeVault || 0;
@@ -60,6 +61,11 @@ class RiskEngine {
       MONO: { trades: 0, wins: 0, pnl: 0 },
       DUO: { trades: 0, wins: 0, pnl: 0 },
       QUAD: { trades: 0, wins: 0, pnl: 0 }
+    };
+    this.virtualPositions = config.virtualPositions || {
+      MONO: {},
+      DUO: {},
+      QUAD: {}
     };
   }
 
@@ -114,7 +120,8 @@ class RiskEngine {
     }
 
     // ─── 1. Risk sub-account (bankroll partition) ───
-    const liquidEquity = Math.max(0, this.equity - this.taxReserves - this.tdsLocked);
+    // TDS is already deducted from wallet equity on trade close, so only subtract unpaid taxReserves.
+    const liquidEquity = Math.max(0, this.equity - this.taxReserves);
     const riskEquity = liquidEquity * this.maxDrawdown;
     reasons.push(`Risk capital: $${riskEquity.toFixed(0)} (${(this.maxDrawdown * 100)}% × Liquid $${liquidEquity.toFixed(0)})`);
 
@@ -144,16 +151,16 @@ class RiskEngine {
     let riskCash = fk * riskEquity;
     reasons.push(`Risk cash: $${riskCash.toFixed(0)}`);
 
-    // ─── 3. Hard cap: per-trade (Elder 2%) ───
-    const perTradeCap = this.perTradeRiskMax * this.equity;
+    // ─── 3. Hard cap: per-trade (Elder 2% of liquid equity) ───
+    const perTradeCap = this.perTradeRiskMax * liquidEquity;
     if (riskCash > perTradeCap) {
       riskCash = perTradeCap;
       reasons.push(`Capped by per-trade limit: $${perTradeCap.toFixed(0)} (${(this.perTradeRiskMax * 100)}%)`);
     }
 
-    // ─── 4. Portfolio risk cap (Elder 6%) ───
+    // ─── 4. Portfolio risk cap (Elder 6% of liquid equity) ───
     const openRisk = this.openPositions.reduce((s, p) => s + p.riskCash, 0);
-    const portCap = this.portRiskMax * this.equity;
+    const portCap = this.portRiskMax * liquidEquity;
     const portAvail = Math.max(0, portCap - openRisk);
     if (riskCash > portAvail) {
       riskCash = portAvail;
@@ -165,7 +172,7 @@ class RiskEngine {
       const groupRisk = this.openPositions
         .filter(p => p.group === group)
         .reduce((s, p) => s + p.riskCash, 0);
-      const groupMax = this.groupCaps[group] * this.equity;
+      const groupMax = this.groupCaps[group] * liquidEquity;
       const groupAvail = Math.max(0, groupMax - groupRisk);
       if (riskCash > groupAvail) {
         riskCash = groupAvail;
@@ -259,6 +266,7 @@ class RiskEngine {
       coin,
       group,
       direction: signal.direction,
+      source: signal.source || 'TECHNICAL',
       entry,
       stop,
       target,
@@ -286,6 +294,7 @@ class RiskEngine {
       coin: sized.coin,
       group: sized.group,
       direction: sized.direction,
+      source: sized.source || 'TECHNICAL',
       entry: sized.entry,
       stop: sized.stop,
       target: sized.target,
@@ -301,6 +310,31 @@ class RiskEngine {
     };
     this.openPositions.push(pos);
     return pos;
+  }
+
+  reset(newEquity = 100000) {
+    this.equity = newEquity;
+    this.peakEquity = newEquity;
+    this.baseBudget = newEquity;
+    this.openPositions = [];
+    this.tradeHistory = [];
+    this.pnlHistory = [];
+    this.equityHistory = [{ equity: newEquity, timestamp: Date.now() }];
+    this.consecutiveLosses = 0;
+    this.dailyPnL = 0;
+    this.lastResetDate = new Date().toDateString();
+    this.taxReserves = 0;
+    this.tdsLocked = 0;
+    this.totalFeesPaid = 0;
+    this.withdrawn = false;
+    this.fortressState = 'INITIAL';
+    this.safeVault = 0;
+    this.virtualStats = {
+      MONO: { trades: 0, wins: 0, pnl: 0 },
+      DUO: { trades: 0, wins: 0, pnl: 0 },
+      QUAD: { trades: 0, wins: 0, pnl: 0 },
+    };
+    this.virtualPositions = { MONO: {}, DUO: {}, QUAD: {} };
   }
 
   // ═══════════════════════════════════════════════════════════
@@ -371,7 +405,7 @@ class RiskEngine {
         // ─── BINANCE FEES (Round trip) ───
         const feeRate = 0.00075; // 0.075% with BNB discount
         const entryFee = pos.notional * feeRate;
-        const exitFee = (price * pos.qty) * feeRate;
+        const exitFee = (exitPrice * pos.qty) * feeRate;
         const totalTradeFee = entryFee + exitFee;
         this.totalFeesPaid += totalTradeFee;
 
@@ -384,14 +418,15 @@ class RiskEngine {
           this.taxReserves += tax;
         }
 
-        // 2. 1% TDS on Sale Proceeds
-        const tds = (price * pos.qty) * 0.01;
+        // 2. Optional TDS on Sale Proceeds (default 0 for futures/perps, 0.01 for spot)
+        const tds = (exitPrice * pos.qty) * (this.tdsRate || 0);
         this.tdsLocked += tds;
 
         const trade = {
           ...pos,
           exit: exitPrice,
-          exitPrice: price,
+          exitPrice: exitPrice,
+          marketPrice: price,
           pnl,
           rResult,
           netPnl: netProfitPerTrade,
@@ -407,13 +442,14 @@ class RiskEngine {
         // Update equity & Daily PnL
         // Net Cash in wallet = Gross PnL - Fees - TDS
         const netCashImpact = pnl - totalTradeFee - tds;
+        const prevEquity = this.equity;
         this.equity += netCashImpact;
         this.dailyPnL += netCashImpact;
         this.peakEquity = Math.max(this.peakEquity, this.equity);
         this.equityHistory.push({ equity: this.equity, timestamp: Date.now() });
         this.pnlHistory.push({
           pnl: netCashImpact,
-          pctReturn: netCashImpact / (this.equity - netCashImpact),
+          pctReturn: prevEquity > 0 ? netCashImpact / prevEquity : 0,
           timestamp: Date.now()
         });
         this.tradeHistory.push(trade);
@@ -465,12 +501,49 @@ class RiskEngine {
   }
 
   /**
-   * Track virtual performance of non-active strategies
+   * Track virtual performance of strategies (MONO, DUO, QUAD) using simulated 1R trades.
+   * Guards against NaN when callers only pass signal flags without settled PnL.
    */
-  updateBattleStats(strategyResults) {
+  updateBattleStats(strategyResults, context = null) {
     for (const [key, res] of Object.entries(strategyResults)) {
-      if (!this.virtualStats[key]) continue;
-      if (res.signal) {
+      if (!this.virtualStats[key] || !res) continue;
+
+      if (context && context.coin && context.prices && context.prices[context.coin]) {
+        const price = context.prices[context.coin];
+        const vPos = this.virtualPositions[key]?.[context.coin];
+
+        // Settle existing virtual position if stop/target hit
+        if (vPos) {
+          const isLong = vPos.direction === 'LONG';
+          const hitStop = isLong ? price <= vPos.stop : price >= vPos.stop;
+          const hitTarget = isLong ? price >= vPos.target : price <= vPos.target;
+          if (hitStop || hitTarget) {
+            const exitPrice = hitStop ? vPos.stop : vPos.target;
+            const rPnl = ((exitPrice - vPos.entry) * (isLong ? 1 : -1)) / vPos.riskDist;
+            this.virtualStats[key].trades++;
+            if (rPnl > 0) this.virtualStats[key].wins++;
+            this.virtualStats[key].pnl += rPnl * 100; // track in normalized $100/R units
+            delete this.virtualPositions[key][context.coin];
+          }
+        }
+
+        // Open new virtual position if strategy fired and none is open for this coin
+        if (!this.virtualPositions[key]?.[context.coin] && res.signal && res.direction && context.atr > 0) {
+          if (!this.virtualPositions[key]) this.virtualPositions[key] = {};
+          const riskDist = 2.5 * context.atr;
+          const isLong = res.direction === 'LONG';
+          this.virtualPositions[key][context.coin] = {
+            direction: res.direction,
+            entry: price,
+            stop: isLong ? price - riskDist : price + riskDist,
+            target: isLong ? price + 5 * context.atr : price - 5 * context.atr,
+            riskDist,
+          };
+        }
+        continue;
+      }
+
+      if (res.signal && typeof res.pnl === 'number' && !Number.isNaN(res.pnl)) {
         this.virtualStats[key].trades++;
         if (res.isWin) this.virtualStats[key].wins++;
         this.virtualStats[key].pnl += res.pnl;
@@ -480,17 +553,17 @@ class RiskEngine {
 
   /**
    * Check all open positions against current prices
-   * Evaluates for RSI divergence or EMA cross against position
+   * Protects against momentum breakdown against the position without cutting winners early
    */
   checkTrendInvalidation(pos, candles) {
-    if (!candles || candles.length < 20) return false;
+    if (!candles || candles.length < 20) return null;
     const closes = candles.map(c => c[4]);
-    const rsi = this._computeRSI(closes); // We'll need access to RSI or pass it in
+    const rsi = this._computeRSI(closes);
 
-    // EXIT LONG if RSI rises above 60 (mean reverted)
-    if (pos.direction === 'LONG' && rsi > 60) return 'TREND_REVERSAL_UP';
-    // EXIT SHORT if RSI drops below 40 (mean reverted)
-    if (pos.direction === 'SHORT' && rsi < 40) return 'TREND_REVERSAL_DOWN';
+    // EXIT LONG only if momentum collapses well below entry zone (RSI < 35)
+    if (pos.direction === 'LONG' && rsi < 35) return 'TREND_REVERSAL_DOWN';
+    // EXIT SHORT only if momentum squeezes well above entry zone (RSI > 65)
+    if (pos.direction === 'SHORT' && rsi > 65) return 'TREND_REVERSAL_UP';
 
     return null;
   }
@@ -655,6 +728,19 @@ class RiskEngine {
       tradeHistory: this.tradeHistory,
       pnlHistory: this.pnlHistory,
       equityHistory: this.equityHistory,
+      taxReserves: this.taxReserves,
+      tdsLocked: this.tdsLocked,
+      tdsRate: this.tdsRate,
+      totalFeesPaid: this.totalFeesPaid,
+      dailyPnL: this.dailyPnL,
+      lastResetDate: this.lastResetDate,
+      baseBudget: this.baseBudget,
+      withdrawn: this.withdrawn,
+      fortressState: this.fortressState,
+      safeVault: this.safeVault,
+      activeStrategy: this.activeStrategy,
+      virtualStats: this.virtualStats,
+      virtualPositions: this.virtualPositions,
       config: {
         maxDrawdown: this.maxDrawdown,
         kellyFraction: this.kellyFraction,
@@ -675,10 +761,35 @@ class RiskEngine {
     this.peakEquity = state.peakEquity || this.peakEquity;
     this.regime = state.regime !== undefined ? state.regime : this.regime;
     this.consecutiveLosses = state.consecutiveLosses || 0;
-    this.openPositions = state.openPositions || [];
+    this.openPositions = (state.openPositions || []).map(p => (
+      p.coin === 'RNDR' ? { ...p, coin: 'RENDER' } : p
+    ));
     this.tradeHistory = state.tradeHistory || [];
     this.pnlHistory = state.pnlHistory || [];
     this.equityHistory = state.equityHistory || [];
+    this.taxReserves = state.taxReserves || 0;
+    this.tdsLocked = state.tdsLocked || 0;
+    if (state.tdsRate !== undefined) this.tdsRate = state.tdsRate;
+    this.totalFeesPaid = state.totalFeesPaid || 0;
+    this.dailyPnL = state.dailyPnL || 0;
+    if (state.lastResetDate) this.lastResetDate = state.lastResetDate;
+    if (state.baseBudget !== undefined) this.baseBudget = state.baseBudget;
+    this.withdrawn = !!state.withdrawn;
+    this.fortressState = state.fortressState || 'INITIAL';
+    this.safeVault = state.safeVault || 0;
+    if (state.activeStrategy) this.activeStrategy = state.activeStrategy;
+    if (state.virtualStats) {
+      for (const k of ['MONO', 'DUO', 'QUAD']) {
+        if (state.virtualStats[k]) {
+          this.virtualStats[k] = {
+            trades: Number(state.virtualStats[k].trades) || 0,
+            wins: Number(state.virtualStats[k].wins) || 0,
+            pnl: Number.isFinite(state.virtualStats[k].pnl) ? state.virtualStats[k].pnl : 0,
+          };
+        }
+      }
+    }
+    if (state.virtualPositions) this.virtualPositions = state.virtualPositions;
     if (state.config) {
       Object.assign(this, state.config);
     }
@@ -729,10 +840,17 @@ class SignalEngine {
       if (ema50 < ema200) trendPts += 12.5;
     }
 
-    // 2. Momentum strength from RSI (distance from 50) — 20 pts
+    // 2. Momentum / RSI room-to-run & pullback fitness — 20 pts
+    // Rewards dip-buy pullbacks (RSI <= 45) & non-overbought LONGs (RSI < 70), and vice-versa for SHORTs
     const rsi = this.computeRSI(closes);
-    const momentumAligned = isLong ? rsi > 50 : rsi < 50;
-    const momPts = momentumAligned ? Math.min(20, (Math.abs(rsi - 50) / 20) * 20) : 0;
+    let momPts = 0;
+    if (isLong) {
+      if (rsi <= 45) momPts = 20;
+      else if (rsi < 70) momPts = Math.round(((70 - rsi) / 25) * 20);
+    } else {
+      if (rsi >= 55) momPts = 20;
+      else if (rsi > 30) momPts = Math.round(((rsi - 30) / 25) * 20);
+    }
 
     // 3. Volatility fitness: ATR% in [0.5%, 4%] sweet spot — 15 pts
     const atr = this.computeATR(candles) || 0;
@@ -840,30 +958,30 @@ class SignalEngine {
     const closes = candles.map(c => c[4]);
     const lastClose = closes[closes.length - 1];
 
-    // TIER 1: MONO (RSI momentum — mean-reversion / pullback buying)
-    // LONG when RSI drops below 45 (oversold dip), SHORT when above 55 (overbought rip).
+    // TIER 1: MONO (RSI mean-reversion pullback)
+    // LONG when RSI dips below 45, SHORT when RSI spikes above 55.
     const rsi = this.computeRSI(closes);
     const signalMono = (rsi < 45) ? 'LONG' : (rsi > 55) ? 'SHORT' : null;
 
-    // TIER 2: DUO (RSI + SMA trend filter)
+    // TIER 2: DUO (Trend + RSI confirmation: price on trend side of SMA20 with non-extreme RSI)
     const sma20 = this.computeSMA(closes, 20);
-    const signalDuo = (signalMono === 'LONG' && lastClose > sma20) ? 'LONG'
-                    : (signalMono === 'SHORT' && lastClose < sma20) ? 'SHORT' : null;
+    const signalDuo = (lastClose > sma20 && rsi >= 48 && rsi <= 68) ? 'LONG'
+                    : (lastClose < sma20 && rsi <= 52 && rsi >= 32) ? 'SHORT' : null;
 
-    // TIER 3: QUAD (RSI + SMA + EMA9 fast-trend confirmation)
+    // TIER 3: QUAD (Multi-filter trend + momentum continuation)
     const ema9 = this.computeEMA(closes, 9);
-    const signalQuad = (signalDuo === 'LONG' && lastClose > ema9) ? 'LONG'
-                     : (signalDuo === 'SHORT' && lastClose < ema9) ? 'SHORT' : null;
+    const ema50 = this.computeEMA(closes, 50);
+    const signalQuad = (lastClose > ema50 && ema9 > sma20 && rsi >= 45 && rsi <= 68) ? 'LONG'
+                     : (lastClose < ema50 && ema9 < sma20 && rsi <= 55 && rsi >= 32) ? 'SHORT' : null;
 
     const atr = this.computeATR(candles);
     const entry = lastClose;
 
     // Report back to RiskEngine's strategyBattle tracking
-    // This is the "Data Harvest" for Gemma to analyze accuracy
     const results = {
-      MONO: { signal: !!signalMono },
-      DUO: { signal: !!signalDuo },
-      QUAD: { signal: !!signalQuad }
+      MONO: { signal: !!signalMono, direction: signalMono },
+      DUO: { signal: !!signalDuo, direction: signalDuo },
+      QUAD: { signal: !!signalQuad, direction: signalQuad }
     };
 
     // Return the ACTIVE signal based on current brain selection
@@ -878,6 +996,12 @@ class SignalEngine {
     if (quality.total < this.minQualityScore) {
       return {
         results,
+        coin: coinId,
+        group,
+        direction: finalDirection,
+        entry,
+        stop: finalDirection === 'LONG' ? entry - 2.5 * atr : entry + 2.5 * atr,
+        rsi,
         rejected: true,
         rejectReason: `quality_score ${quality.total} < ${this.minQualityScore}`,
         qualityScore: quality.total,
@@ -895,10 +1019,11 @@ class SignalEngine {
       coin: coinId,
       group,
       direction: finalDirection,
+      source: 'TECHNICAL',
       entry,
       stop: finalDirection === 'LONG' ? entry - 2.5 * atr : entry + 2.5 * atr,
       target: finalDirection === 'LONG' ? entry + 5 * atr : entry - 5 * atr,
-      atr, price: lastClose,
+      atr, rsi, price: lastClose,
       winProb,
       avgWinR: 2.5, avgLossR: 1.0,
       qualityScore: quality.total,
@@ -908,11 +1033,12 @@ class SignalEngine {
   }
 
   computeEMA(values, period) {
-    if (values.length < period) return values[values.length-1];
+    if (!values || values.length === 0) return 0;
+    if (values.length < period) return values[values.length - 1];
     const k = 2 / (period + 1);
-    let ema = values[0];
-    for (let i = 1; i < values.length; i++) {
-        ema = (values[i] * k) + (ema * (1 - k));
+    let ema = values.slice(0, period).reduce((s, v) => s + v, 0) / period;
+    for (let i = period; i < values.length; i++) {
+      ema = (values[i] * k) + (ema * (1 - k));
     }
     return ema;
   }

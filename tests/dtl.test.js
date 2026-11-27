@@ -5,6 +5,8 @@ describe('Task 2: Distance-to-Liquidation (DTL) hard constraint', () => {
   let engine;
 
   beforeEach(() => {
+    config.FEATURES.USE_BAYESIAN_KELLY = false;
+    config.FEATURES.USE_REGIME_OVERLAY = false;
     config.FEATURES.USE_DTL_CONSTRAINT = true;
     config.DTL.MIN_LIQUIDATION_BUFFER_PCT = 0.15;
     config.DTL.DEFAULT_MAINTENANCE_MARGIN = 0.005;

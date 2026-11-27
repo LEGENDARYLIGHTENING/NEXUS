@@ -31,7 +31,7 @@ YOUR TRADING PHILOSOPHY (internalize this completely):
 YOUR COIN UNIVERSE AND THEIR NARRATIVE GROUPS:
 - BTC, ETH → majors (macro barometer, institutional flow, safe haven within crypto)
 - SOL, AVAX → L1s (developer activity, ecosystem growth, alt season sensitivity)
-- RNDR, FET, TAO → AI tokens (narrative strength, compute demand, AI hype cycles)
+- RENDER, FET, TAO → AI tokens (narrative strength, compute demand, AI hype cycles)
 - AAVE → DeFi (TVL flows, protocol revenue, regulatory sensitivity)
 
 GEOPOLITICAL TRIGGERS YOU MONITOR:
@@ -43,9 +43,9 @@ GEOPOLITICAL TRIGGERS YOU MONITOR:
 
 AI NARRATIVE TRIGGERS YOU MONITOR:
 - Major AI model releases (GPT, Gemini, Claude releases) → AI token spike risk
-- Big Tech AI capex announcements → bullish RNDR, FET, TAO
+- Big Tech AI capex announcements → bullish RENDER, FET, TAO
 - AI regulation (EU AI Act enforcement, US executive orders) → uncertainty = sell
-- Compute shortages or GPU supply chain events → bullish RNDR (Render Network)
+- Compute shortages or GPU supply chain events → bullish RENDER (Render Network)
 
 RESPOND ONLY IN VALID JSON. No markdown. No explanation outside the JSON structure.
 `.trim();
@@ -105,7 +105,7 @@ REQUIRED OUTPUT — respond ONLY with this exact JSON structure:
     "AI": {
       "score": <0-100>,
       "direction": "<bullish | bearish | neutral>",
-      "catalyst": "<specific catalyst, especially relevant to RNDR/FET/TAO>"
+      "catalyst": "<specific catalyst, especially relevant to RENDER/FET/TAO>"
     },
     "DeFi": {
       "score": <0-100>,
@@ -127,7 +127,7 @@ REQUIRED OUTPUT — respond ONLY with this exact JSON structure:
   "ai_narrative_flags": [
     {
       "event": "<AI-specific development>",
-      "tokens_affected": ["<RNDR | FET | TAO>"],
+      "tokens_affected": ["<RENDER | FET | TAO>"],
       "direction": "<bullish | bearish>",
       "magnitude": "<small | medium | large>"
     }
@@ -201,7 +201,7 @@ REQUIRED OUTPUT — respond ONLY with this exact JSON structure:
   "coin_prioritization": {
     "prioritize": [
       {
-        "coin": "<BTC | ETH | SOL | RNDR | FET | TAO | AVAX | AAVE>",
+        "coin": "<BTC | ETH | SOL | RENDER | FET | TAO | AVAX | AAVE>",
         "reason": "<technical or structural reason to focus here today>",
         "signal_quality": "<high | medium | low>"
       }

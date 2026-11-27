@@ -127,6 +127,7 @@
       const [data, setData] = useState(null);
       const [equity, setEquity] = useState([]);
       const [trades, setTrades] = useState([]);
+      const [positions, setPositions] = useState([]);
       const [signals, setSignals] = useState([]);
       const [candles, setCandles] = useState({});
       const [tab, setTab] = useState('dashboard');
@@ -140,10 +141,11 @@
 
       const refresh = useCallback(async () => {
         try {
-          const [dash, eq, tr, sig, sent, snap, plan] = await Promise.all([
+          const [dash, eq, tr, posList, sig, sent, snap, plan, learningData] = await Promise.all([
             api('/api/dashboard'),
             api('/api/equity?limit=300'),
             api('/api/trades?limit=100'),
+            api('/api/positions'),
             api('/api/signals?limit=50'),
             api('/api/sentiment'),
             api('/api/snapshots'),
@@ -151,16 +153,18 @@
             api('/api/ai/learning'),
           ]);
           setData(dash);
+          setPositions(posList || []);
           
-          // Compute Split Performance
-          const tech = tr.filter(t => t.source === 'TECHNICAL');
-          const res = tr.filter(t => t.source === 'RESEARCH');
+          // Compute Split Performance (closed trades only)
+          const closedTrades = (tr || []).filter(t => t.status === 'closed');
+          const tech = closedTrades.filter(t => (t.source || 'TECHNICAL') === 'TECHNICAL');
+          const res = closedTrades.filter(t => t.source === 'RESEARCH');
           const calculateS = (list) => {
-            const wins = list.filter(l => l.pnl > 0).length;
+            const wins = list.filter(l => (l.pnl || 0) > 0).length;
             return {
               count: list.length,
               winRate: list.length > 0 ? (wins / list.length) * 100 : 0,
-              pnl: list.reduce((s,l) => s + l.pnl, 0)
+              pnl: list.reduce((s,l) => s + (l.pnl || 0), 0)
             };
           };
           setSplitPerf({ tech: calculateS(tech), research: calculateS(res) });
@@ -171,7 +175,7 @@
           setSentiment(sent || []);
           setSnapshots(snap || []);
           setFuturePlan(plan);
-          setLearning(learning || { logs: [], stats: { total: 0, successRate: 0 } });
+          setLearning(learningData || { logs: [], stats: { total: 0, successRate: 0 } });
           setLoading(false);
         } catch(e) { console.error(e); }
       }, []);
@@ -589,17 +593,26 @@
           {/* ═══ POSITIONS ═══ */}
           {tab === 'positions' && (
             <div style={S.card}>
-              <div style={S.cardTitle}>Open Positions</div>
-              {(!data.openPositions || data.openPositions === 0) ? (
+              <div style={S.cardTitle}>Open Positions ({positions.length})</div>
+              {positions.length === 0 ? (
                 <div style={{color:'var(--text2)',padding:30,textAlign:'center'}}>No open positions</div>
               ) : (
                 <table style={S.table}>
-                  <thead><tr>{['Coin','Dir','Entry','Stop','Target','Qty','Risk $','R:R'].map(h=><th key={h} style={S.th}>{h}</th>)}</tr></thead>
+                  <thead><tr>{['Coin','Dir','Source','Entry','Stop','Target','Qty','Risk $','R:R'].map(h=><th key={h} style={S.th}>{h}</th>)}</tr></thead>
                   <tbody>
-                    {/* Positions are fetched from dashboard data */}
-                    <tr><td colSpan={8} style={{...S.td, color:'var(--text2)', textAlign:'center'}}>
-                      {data.openPositions} positions open — details in logs
-                    </td></tr>
+                    {positions.map((p, i) => (
+                      <tr key={p.id || i}>
+                        <td style={S.td}><span style={{fontWeight:700}}>{p.coin}</span></td>
+                        <td style={S.td}><span style={S.badge(p.direction==='LONG'?'var(--green)':'var(--red)')}>{p.direction}</span></td>
+                        <td style={S.td}><span style={S.badge('var(--accent)')}>{p.source || 'TECHNICAL'}</span></td>
+                        <td style={S.td}>${p.entry?.toFixed(2)}</td>
+                        <td style={S.td}>${p.stop?.toFixed(2)}</td>
+                        <td style={S.td}>${p.target?.toFixed(2)}</td>
+                        <td style={S.td}>{p.qty?.toFixed(4)}</td>
+                        <td style={S.td}>${p.riskCash?.toFixed(0)}</td>
+                        <td style={S.td}>{p.rr ? `${p.rr.toFixed(1)}R` : '-'}</td>
+                      </tr>
+                    ))}
                   </tbody>
                 </table>
               )}
@@ -614,20 +627,23 @@
                 <div style={{color:'var(--text2)',padding:30,textAlign:'center'}}>No signals yet — start the bot</div>
               ) : (
                 <table style={S.table}>
-                  <thead><tr>{['Time','Coin','Dir','Entry','Stop','RSI','Conf','Exec'].map(h=><th key={h} style={S.th}>{h}</th>)}</tr></thead>
+                  <thead><tr>{['Time','Coin','Dir','Entry','Stop','RSI','Score / Prob','Exec','Note'].map(h=><th key={h} style={S.th}>{h}</th>)}</tr></thead>
                   <tbody>
-                    {signals.slice(0,40).map((s,i) => (
+                    {signals.slice(0,40).map((s,i) => {
+                      const prob = s.winProb ?? s.confidence ?? (s.qualityScore !== undefined ? s.qualityScore / 100 : null);
+                      return (
                       <tr key={i}>
                         <td style={S.td}>{new Date(s.timestamp).toLocaleString()}</td>
                         <td style={S.td}><span style={{fontWeight:700}}>{s.coin}</span></td>
-                        <td style={S.td}><span style={S.badge(s.direction==='LONG'?'var(--green)':'var(--red)')}>{s.direction}</span></td>
-                        <td style={S.td}>${s.entry?.toFixed(2)}</td>
-                        <td style={S.td}>${s.stop?.toFixed(2)}</td>
-                        <td style={S.td}>{s.rsi?.toFixed(1)}</td>
-                        <td style={S.td}>{(s.confidence*100).toFixed(1)}%</td>
+                        <td style={S.td}><span style={S.badge(s.direction==='LONG'?'var(--green)':s.direction==='SHORT'?'var(--red)':'var(--text2)')}>{s.direction || '-'}</span></td>
+                        <td style={S.td}>{s.entry !== undefined ? `$${s.entry.toFixed(2)}` : '-'}</td>
+                        <td style={S.td}>{s.stop !== undefined ? `$${s.stop.toFixed(2)}` : '-'}</td>
+                        <td style={S.td}>{s.rsi !== undefined ? s.rsi.toFixed(1) : '-'}</td>
+                        <td style={S.td}>{prob !== null ? `${(prob * 100).toFixed(1)}%` : '-'}</td>
                         <td style={S.td}><span style={S.badge(s.executed?'var(--green)':'var(--text2)')}>{s.executed?'YES':'NO'}</span></td>
+                        <td style={{...S.td, fontSize:10, color:'var(--text2)'}}>{s.reject_reason || s.source || ''}</td>
                       </tr>
-                    ))}
+                    );})}
                   </tbody>
                 </table>
               )}
