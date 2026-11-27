@@ -114,8 +114,13 @@ class RiskEngine {
     const { coin, group, entry, stop, target, winProb, avgWinR, avgLossR } = signal;
 
     // ─── 0. Basic validation ───
-    const rr = Math.abs(target - entry) / Math.abs(entry - stop);
-    if (rr < this.minRR) {
+    const stopDist = Math.abs(entry - stop);
+    if (!Number.isFinite(stopDist) || stopDist <= 0) {
+      return { approved: false, reason: 'Invalid stop distance (0)' };
+    }
+    const rr = Math.abs(target - entry) / stopDist;
+    // Allow tiny IEEE-754 floating-point rounding tolerance (e.g. 5*atr / 2.5*atr = 1.9999999999999998)
+    if (rr + 1e-9 < this.minRR) {
       return { approved: false, reason: `R:R ${rr.toFixed(2)} below minimum ${this.minRR}` };
     }
 

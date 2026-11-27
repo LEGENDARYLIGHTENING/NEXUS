@@ -14,8 +14,12 @@ const { AIEngine, buildCandleSummary, fetchHeadlines } = require('./ai-engine');
 
 // ─── CONFIG ───
 const PORT = process.env.PORT || 3000;
-const BINANCE_WS = 'wss://stream.binance.com:9443/stream';
-const BINANCE_REST = 'https://api.binance.com/api/v3';
+const BINANCE_WS_ENDPOINTS = [
+  'wss://data-stream.binance.vision/stream',
+  'wss://stream.binance.com:9443/stream',
+  'wss://stream.binance.com:443/stream',
+];
+const BINANCE_REST = 'https://data-api.binance.vision/api/v3';
 
 const COINS = [
   { id: 'BTC', symbol: 'BTCUSDT', group: 'majors' },
@@ -101,6 +105,10 @@ let botRunning = false;
 let botInterval = null;
 let wsConnection = null;
 let wsReconnectTimer = null;
+let wsEndpointIndex = 0;
+let wsFailures = 0;
+let wsConnected = false;
+let restPollTimer = null;
 let logs = [];
 let lastOverlayPoll = 0;
 const snapshotCooldowns = {}; // { coinId: timestamp }
@@ -125,10 +133,10 @@ function addLog(msg, type = 'info') {
 async function fetchKlines(symbol, interval = '1h', limit = 100) {
   const endpoints = [
     `${BINANCE_REST}/klines`,
+    'https://api.binance.com/api/v3/klines',
     'https://api1.binance.com/api/v3/klines',
     'https://api2.binance.com/api/v3/klines',
     'https://api3.binance.com/api/v3/klines',
-    'https://data-api.binance.vision/api/v3/klines'
   ];
   for (const base of endpoints) {
     try {
@@ -178,17 +186,58 @@ async function initCandleCache() {
 }
 
 /**
- * Connect to Binance WebSocket for real-time price updates
+ * REST fallback polling when WebSocket is unavailable (e.g. HTTP 451 geo-blocks)
+ */
+async function pollRestCandles() {
+  for (const coin of COINS) {
+    const latest = await fetchKlines(coin.symbol, '1h', 3);
+    if (!latest || !latest.length) continue;
+    const newest = latest[latest.length - 1];
+    livePrices[coin.id] = newest[4];
+    if (!candleCache[coin.id]) {
+      candleCache[coin.id] = latest;
+      continue;
+    }
+    for (const c of latest) {
+      const last = candleCache[coin.id][candleCache[coin.id].length - 1];
+      if (last && last[0] === c[0]) {
+        candleCache[coin.id][candleCache[coin.id].length - 1] = c;
+      } else if (!last || c[0] > last[0]) {
+        candleCache[coin.id].push(c);
+        if (candleCache[coin.id].length > 150) candleCache[coin.id].shift();
+      }
+    }
+    db.saveCandles(coin.id, candleCache[coin.id]);
+  }
+}
+
+function ensureRestFallback(enable) {
+  if (enable && !restPollTimer) {
+    restPollTimer = setInterval(() => {
+      if (!wsConnected) pollRestCandles().catch(() => {});
+    }, 60 * 1000);
+  } else if (!enable && restPollTimer) {
+    clearInterval(restPollTimer);
+    restPollTimer = null;
+  }
+}
+
+/**
+ * Connect to Binance WebSocket for real-time price updates (with mirror + REST fallback)
  */
 function connectBinanceWS() {
   const streams = COINS.map(c => `${c.symbol.toLowerCase()}@kline_1h`).join('/');
-  const wsUrl = `${BINANCE_WS}?streams=${streams}`;
+  const baseWs = BINANCE_WS_ENDPOINTS[wsEndpointIndex % BINANCE_WS_ENDPOINTS.length];
+  const wsUrl = `${baseWs}?streams=${streams}`;
 
   try {
     wsConnection = new WebSocket(wsUrl);
 
     wsConnection.on('open', () => {
-      addLog('Connected to Binance WebSocket', 'success');
+      wsConnected = true;
+      wsFailures = 0;
+      ensureRestFallback(false);
+      addLog(`Connected to Binance WebSocket (${baseWs})`, 'success');
     });
 
     wsConnection.on('message', (data) => {
@@ -232,25 +281,38 @@ function connectBinanceWS() {
     });
 
     wsConnection.on('close', () => {
-      addLog('Binance WS disconnected — reconnecting in 5s...', 'warn');
+      wsConnected = false;
+      wsFailures++;
+      wsEndpointIndex = (wsEndpointIndex + 1) % BINANCE_WS_ENDPOINTS.length;
+      ensureRestFallback(true);
+      const backoffMs = Math.min(5 * 60 * 1000, 5000 * Math.pow(2, Math.max(0, wsFailures - 1)));
+      if (wsFailures <= 3 || wsFailures % 10 === 0) {
+        addLog(`Binance WS disconnected — trying next endpoint in ${Math.round(backoffMs / 1000)}s (REST fallback active)`, 'warn');
+      }
       if (!wsReconnectTimer) {
         wsReconnectTimer = setTimeout(() => {
           wsReconnectTimer = null;
           connectBinanceWS();
-        }, 5000);
+        }, backoffMs);
       }
     });
 
     wsConnection.on('error', (err) => {
-      addLog(`Binance WS error: ${err.message}`, 'error');
+      if (wsFailures <= 3 || wsFailures % 10 === 0) {
+        addLog(`Binance WS error (${baseWs}): ${err.message}`, 'error');
+      }
     });
   } catch (err) {
+    wsConnected = false;
+    wsFailures++;
+    wsEndpointIndex = (wsEndpointIndex + 1) % BINANCE_WS_ENDPOINTS.length;
+    ensureRestFallback(true);
     addLog(`Failed to connect Binance WS: ${err.message}`, 'error');
     if (!wsReconnectTimer) {
       wsReconnectTimer = setTimeout(() => {
         wsReconnectTimer = null;
         connectBinanceWS();
-      }, 10000);
+      }, 15000);
     }
   }
 }
@@ -821,6 +883,8 @@ function shutdown(signal) {
   addLog(`Received ${signal} — flushing state before exit`, 'info');
   botRunning = false;
   if (botInterval) clearInterval(botInterval);
+  if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
+  ensureRestFallback(false);
   db.setState('risk_engine', riskEngine.exportState());
   db.setState('ai_engine', aiEngine.exportState());
   db.close();

@@ -44,13 +44,18 @@ class RegimeOverlay {
           this._fetch(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${symbol}`),
           this._fetch(`https://fapi.binance.com/fapi/v1/openInterest?symbol=${symbol}`)
         ]);
-        
+        if (funding.code || oi.code) continue; // e.g. geo-blocked or unsupported symbol
+
         const fundingRate = parseFloat(funding.lastFundingRate || 0);
         const openInterest = parseFloat(oi.openInterest || 0);
-        
-        this.updateMetrics(c.id, fundingRate, openInterest);
+        if (openInterest > 0) {
+          this.updateMetrics(c.id, fundingRate, openInterest);
+        }
       } catch (err) {
-        console.warn(`[REGIME OVERLAY] Failed to poll ${symbol}: ${err.message}`);
+        if (!this._warnedFailure) {
+          this._warnedFailure = true;
+          console.warn(`[REGIME OVERLAY] Poll unavailable (${err.message}); defaulting to NEUTRAL`);
+        }
       }
     }
   }

@@ -205,4 +205,27 @@ describe('Bug fixes: RiskEngine & SignalEngine integrity', () => {
     expect(engine.fortressState).toBe('INITIAL');
     expect(engine.safeVault).toBe(0);
   });
+
+  test('sizePosition approves exact 2.0 R:R despite IEEE-754 floating-point precision', () => {
+    config.FEATURES.USE_BAYESIAN_KELLY = false;
+    config.FEATURES.USE_DTL_CONSTRAINT = false;
+    config.FEATURES.USE_REGIME_OVERLAY = false;
+
+    const engine = new RiskEngine({ equity: 100000, minRR: 2.0 });
+    const entry = 2143.17;
+    const atr = 17.31;
+    const sized = engine.sizePosition({
+      coin: 'ETH',
+      group: 'majors',
+      direction: 'LONG',
+      entry,
+      stop: entry - 2.5 * atr,
+      target: entry + 5 * atr,
+      winProb: 0.55,
+      avgWinR: 2.5,
+      avgLossR: 1.0,
+    });
+    expect(sized.approved).toBe(true);
+    expect(sized.rr).toBeGreaterThanOrEqual(2.0 - 1e-9);
+  });
 });
