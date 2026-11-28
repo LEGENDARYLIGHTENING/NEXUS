@@ -244,7 +244,7 @@ describe('Bug fixes: RiskEngine & SignalEngine integrity', () => {
     expect(evalOS.results.MONO.signal).toBe(false);
 
     const ai = new AIEngine();
-    expect(ai.groqModel).toBe('llama-3.3-70b-versatile');
+    expect(ai.groqModel).toBe('openai/gpt-oss-120b');
     ai.lastPlan = ai.buildFallbackPlan('test');
     ai.lastPlanAt = Date.now() - (20 * 60 * 1000); // 20 mins ago
     expect(ai.needsRefresh(12)).toBe(true);

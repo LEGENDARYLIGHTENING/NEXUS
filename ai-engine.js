@@ -335,10 +335,10 @@ class AIEngine {
   constructor(config = {}) {
     this.groqApiKey = config.groqApiKey || process.env.GROQ_API_KEY;
     this.gemmaApiKey = config.gemmaApiKey || process.env.GEMMA_API_KEY; // Google AI Studio
-    this.groqModel = config.groqModel || 'llama-3.3-70b-versatile';
-    this.groqFallbacks = config.groqFallbacks || ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'];
-    this.gemmaModel = config.gemmaModel || 'gemma-4-31b-it';
-    this.gemmaFallbacks = config.gemmaFallbacks || ['gemma-4-31b-it', 'gemma-3-27b-it', 'gemini-2.5-flash'];
+    this.groqModel = config.groqModel || 'openai/gpt-oss-120b';
+    this.groqFallbacks = config.groqFallbacks || ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-20b'];
+    this.gemmaModel = config.gemmaModel || 'gemini-3.5-flash';
+    this.gemmaFallbacks = config.gemmaFallbacks || ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemma-4-31b-it', 'gemma-4-26b-a4b-it'];
     this.lastPlan = null;
     this.lastPlanAt = null;
     this.planHistory = [];
@@ -352,14 +352,32 @@ class AIEngine {
     console.log(`[AI:${type.toUpperCase()}] ${msg}`);
   }
 
-  // ─── GROQ API CALL (with automatic model fallback) ───
+  async _discoverGroqModels() {
+    try {
+      const res = await fetch('https://api.groq.com/openai/v1/models', {
+        headers: { 'Authorization': `Bearer ${this.groqApiKey}` },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) return [];
+      const data = await res.json();
+      return (data.data || [])
+        .map(m => m.id)
+        .filter(id => !/whisper|guard|orpheus|tts|safeguard/i.test(id));
+    } catch (_) {
+      return [];
+    }
+  }
+
+  // ─── GROQ API CALL (with automatic model fallback & live discovery) ───
   async callGroq(prompt, temperature = 0.3) {
     if (!this.groqApiKey) throw new Error('GROQ_API_KEY not set');
 
-    const models = [...new Set([this.groqModel, ...this.groqFallbacks])];
+    let models = [...new Set([this.groqModel, ...this.groqFallbacks])];
     let lastError = null;
+    let triedDiscovery = false;
 
-    for (const model of models) {
+    for (let i = 0; i < models.length; i++) {
+      const model = models[i];
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 30000);
       try {
@@ -374,8 +392,7 @@ class AIEngine {
             model,
             messages: [{ role: 'user', content: prompt }],
             temperature,
-            max_tokens: 2000,
-            response_format: { type: 'json_object' },
+            max_tokens: 4096,
           }),
         });
         clearTimeout(timeout);
@@ -383,6 +400,11 @@ class AIEngine {
         if (!res.ok) {
           const err = await res.text();
           lastError = new Error(`Groq API error ${res.status} (${model}): ${err}`);
+          if (res.status === 404 && !triedDiscovery && i === models.length - 1) {
+            triedDiscovery = true;
+            const live = await this._discoverGroqModels();
+            for (const m of live) if (!models.includes(m)) models.push(m);
+          }
           continue;
         }
 
@@ -394,8 +416,11 @@ class AIEngine {
         }
         const startIndex = text.indexOf('{');
         const endIndex = text.lastIndexOf('}');
-        const clean = (startIndex !== -1 && endIndex !== -1) ? text.substring(startIndex, endIndex + 1) : text;
-        return JSON.parse(clean);
+        if (startIndex === -1 || endIndex === -1) {
+          lastError = new Error(`Invalid JSON format from ${model}: ${text.substring(0, 60)}...`);
+          continue;
+        }
+        return JSON.parse(text.substring(startIndex, endIndex + 1));
       } catch (err) {
         clearTimeout(timeout);
         lastError = err;
@@ -413,11 +438,11 @@ class AIEngine {
 
     for (const model of models) {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 45000);
+      const timeout = setTimeout(() => controller.abort(), 25000);
       try {
         const generationConfig = {
           temperature,
-          maxOutputTokens: 2000,
+          maxOutputTokens: 8192,
         };
         if (!model.startsWith('gemma-3')) {
           generationConfig.responseMimeType = 'application/json';
