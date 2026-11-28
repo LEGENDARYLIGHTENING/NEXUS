@@ -815,7 +815,7 @@ class SignalEngine {
       avgLossR: 1.0,
     };
     this.activeStrategy = 'DUO';
-    this.minQualityScore = 55; // Reject anything below this
+    this.minQualityScore = 50; // Reject anything below this
     this.currentSentiment = {}; // injected by server each tick
   }
 

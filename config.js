@@ -9,8 +9,8 @@ module.exports = {
   
   // Bayesian Kelly Params
   BAYESIAN_KELLY: {
-    KAPPA: 25,
-    MIN_RISK_FRACTION: 0.05, // 5% of normal Kelly fraction as cold-start floor
+    KAPPA: 15,
+    MIN_RISK_FRACTION: 0.25, // 25% of normal Kelly fraction as cold-start floor
   },
 
   // Distance-to-Liquidation (DTL) Constraints

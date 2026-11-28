@@ -113,6 +113,7 @@ let wsConnected = false;
 let restPollTimer = null;
 let logs = [];
 let lastOverlayPoll = 0;
+let manualRegimeOverride = null; // { level, setAt } — respected until next AI plan refresh
 let lastEquitySaved = { equity: null, dd: null, ts: 0 };
 const snapshotCooldowns = {}; // { coinId: timestamp }
 const SNAPSHOT_COOLDOWN_MS = 15 * 60 * 1000;
@@ -359,11 +360,16 @@ function _botTickInner() {
   riskEngine.candleCache = candleCache;
   signalEngine.currentSentiment = currentSentiment;
 
-  // Strategy + Regime from AI plan (Groq + Gemma hybrid)
+  // Strategy + Regime from AI plan (respecting manual regime override until next AI plan)
   const strategy = aiEngine.getCurrentStrategy();
   signalEngine.activeStrategy = strategy;
   riskEngine.activeStrategy = strategy;
-  riskEngine.regime = aiEngine.getCurrentRegime();
+  if (manualRegimeOverride && (!aiEngine.lastPlanAt || manualRegimeOverride.setAt > aiEngine.lastPlanAt)) {
+    riskEngine.regime = manualRegimeOverride.level;
+  } else {
+    manualRegimeOverride = null;
+    riskEngine.regime = aiEngine.getCurrentRegime();
+  }
 
   // Apply AI-recommended risk params (only if plan exists with confidence)
   const aiParams = aiEngine.getCurrentRiskParams();
@@ -783,6 +789,7 @@ app.post('/api/config', requireAuth, (req, res) => {
 app.post('/api/regime/:level', requireAuth, (req, res) => {
   const level = parseInt(req.params.level);
   if (![0, 1, 2].includes(level)) return res.status(400).json({ error: 'Invalid regime: 0, 1, or 2' });
+  manualRegimeOverride = { level, setAt: Date.now() };
   riskEngine.regime = level;
   const labels = { 0: 'RISK-OFF', 1: 'NEUTRAL', 2: 'RISK-ON' };
   addLog(`Regime changed to ${labels[level]} (×${riskEngine.regimeScalars[level]})`, 'info');
