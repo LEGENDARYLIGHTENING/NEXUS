@@ -1,4 +1,5 @@
 const { RiskEngine, SignalEngine } = require('../risk-engine');
+const { AIEngine } = require('../ai-engine');
 const config = require('../config');
 
 describe('Task 1: Bayesian-shrinkage Kelly sizing', () => {
@@ -227,5 +228,29 @@ describe('Bug fixes: RiskEngine & SignalEngine integrity', () => {
     });
     expect(sized.approved).toBe(true);
     expect(sized.rr).toBeGreaterThanOrEqual(2.0 - 1e-9);
+  });
+
+  test('MONO signal does not overlap TREND_SHIELD exit zones and AIEngine uses valid defaults + 15m fallback retry', () => {
+    const sig = new SignalEngine();
+    sig.activeStrategy = 'MONO';
+    // Strongly overbought candles (RSI > 65) should NOT open MONO SHORT (which TREND_SHIELD immediately exits)
+    const overbought = Array.from({ length: 60 }, (_, i) => [i * 3600000, 100 + i * 2, 102 + i * 2, 99 + i * 2, 101 + i * 2, 1500]);
+    const evalOB = sig.evaluate('RENDER', 'AI', overbought);
+    expect(evalOB.results.MONO.signal).toBe(false);
+
+    // Strongly oversold candles (RSI < 35) should NOT open MONO LONG
+    const oversold = Array.from({ length: 60 }, (_, i) => [i * 3600000, 200 - i * 2, 201 - i * 2, 198 - i * 2, 199 - i * 2, 1500]);
+    const evalOS = sig.evaluate('RENDER', 'AI', oversold);
+    expect(evalOS.results.MONO.signal).toBe(false);
+
+    const ai = new AIEngine();
+    expect(ai.groqModel).toBe('llama-3.3-70b-versatile');
+    ai.lastPlan = ai.buildFallbackPlan('test');
+    ai.lastPlanAt = Date.now() - (20 * 60 * 1000); // 20 mins ago
+    expect(ai.needsRefresh(12)).toBe(true);
+
+    ai.lastPlan = { plan_version: 'hybrid-v2', confidence_overall: 0.8 };
+    ai.lastPlanAt = Date.now() - (20 * 60 * 1000);
+    expect(ai.needsRefresh(12)).toBe(false);
   });
 });

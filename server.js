@@ -74,8 +74,10 @@ function harvestTrainingData(coinId, outcome, trade) {
   const isRealTrade = trade.reason && trade.reason !== 'volatility_spike' && trade.reason !== 'ai_verification';
   const isSynthetic = sentiment.source === 'X-Simulated';
   if (isSynthetic && !isRealTrade) { _harvestStats.rejected++; return; }
-  if (trade.reason === 'volatility_spike' && Math.abs(pctOrPnl) < 2.0) { _harvestStats.rejected++; return; }
-  const dedupeKey = `${coinId}|${sentiment.text}|${trade.direction || ''}`;
+  if (trade.reason === 'volatility_spike' && Math.abs(pctOrPnl) < 1.5) { _harvestStats.rejected++; return; }
+  const dedupeKey = (isRealTrade && trade.id)
+    ? `trade|${trade.id}`
+    : `${coinId}|${sentiment.text}|${trade.direction || ''}`;
   const lastSeen = _harvestSeen.get(dedupeKey) || 0;
   if (Date.now() - lastSeen < 10 * 60 * 1000) { _harvestStats.rejected++; return; }
   _harvestSeen.set(dedupeKey, Date.now());
@@ -111,8 +113,13 @@ let wsConnected = false;
 let restPollTimer = null;
 let logs = [];
 let lastOverlayPoll = 0;
+let lastEquitySaved = { equity: null, dd: null, ts: 0 };
 const snapshotCooldowns = {}; // { coinId: timestamp }
 const SNAPSHOT_COOLDOWN_MS = 15 * 60 * 1000;
+const technicalCooldowns = {}; // { coinId: timestamp } prevent same-tick / rapid whipsaw re-entry
+const TECHNICAL_COOLDOWN_MS = 30 * 60 * 1000;
+const rejectedSignalCooldowns = {}; // { key: timestamp } prevent flooding signals.json every 60s
+const REJECTED_SIGNAL_COOLDOWN_MS = 15 * 60 * 1000;
 const researchCooldowns = {}; // { coinId: timestamp } prevent 60s re-entry loops on stopped research trades
 const RESEARCH_COOLDOWN_MS = 4 * 60 * 60 * 1000;
 
@@ -142,6 +149,7 @@ async function fetchKlines(symbol, interval = '1h', limit = 100) {
     try {
       const url = `${base}?symbol=${symbol}&interval=${interval}&limit=${limit}`;
       const res = await fetch(url, {
+        signal: AbortSignal.timeout(10000),
         headers: {
           'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
           'Accept': 'application/json'
@@ -390,6 +398,7 @@ function _botTickInner() {
   // ─── 2. Check open positions against live prices ───
   const closed = riskEngine.checkPositions(livePrices);
   for (const trade of closed) {
+    technicalCooldowns[trade.coin] = Date.now();
     db.saveTrade(trade);
     const emoji = trade.pnl > 0 ? '🟢' : '🔴';
     const r = Number(trade.rResult) || 0;
@@ -455,15 +464,12 @@ function _botTickInner() {
     // Skip AI-flagged avoid coins
     if (avoidCoins.has(coin.id)) continue;
 
-    // Don't open multiple positions on same coin
-    if (riskEngine.openPositions.find(p => p.coin === coin.id)) continue;
-
     if (!candles || candles.length < 30) continue;
 
     const result = signalEngine.evaluate(coin.id, coin.group, candles);
     if (!result) continue;
 
-    // Record battle stats with live price/ATR context for virtual trade settlement
+    // Record battle stats for ALL coins every tick so open virtual positions can settle
     if (result.results) {
       riskEngine.updateBattleStats(result.results, {
         coin: coin.id,
@@ -472,12 +478,23 @@ function _botTickInner() {
       });
     }
 
+    // Don't open multiple positions on same coin
+    if (riskEngine.openPositions.find(p => p.coin === coin.id)) continue;
+
+    // Respect post-close cooldown to prevent same-tick / 60s whipsaw re-entries
+    if (technicalCooldowns[coin.id] && (Date.now() - technicalCooldowns[coin.id]) < TECHNICAL_COOLDOWN_MS) continue;
+
     if (result.rejected) {
-      db.saveSignal({
-        coin: coin.id, group: coin.group, direction: result.direction,
-        entry: result.entry, stop: result.stop, rsi: result.rsi,
-        timestamp: Date.now(), qualityScore: result.qualityScore
-      }, false, result.rejectReason);
+      const rejKey = `${coin.id}|${result.direction || ''}|${result.rejectReason || ''}`;
+      const nowTs = Date.now();
+      if (!rejectedSignalCooldowns[rejKey] || (nowTs - rejectedSignalCooldowns[rejKey]) >= REJECTED_SIGNAL_COOLDOWN_MS) {
+        rejectedSignalCooldowns[rejKey] = nowTs;
+        db.saveSignal({
+          coin: coin.id, group: coin.group, direction: result.direction,
+          entry: result.entry, stop: result.stop, rsi: result.rsi,
+          timestamp: nowTs, qualityScore: result.qualityScore
+        }, false, result.rejectReason);
+      }
       continue;
     }
 
@@ -550,9 +567,14 @@ function _botTickInner() {
     }
   }
 
-  // ─── 6. Save equity snapshot ───
+  // ─── 6. Save equity snapshot (when changed or every 15m) ───
   const perf = riskEngine.getPerformance();
-  db.saveEquity(perf.equity, perf.peakEquity, perf.currentDD);
+  const eqNow = Date.now();
+  const eqChanged = lastEquitySaved.equity === null || Math.abs(perf.equity - lastEquitySaved.equity) > 0.01;
+  if (eqChanged || (eqNow - lastEquitySaved.ts) >= 15 * 60 * 1000) {
+    lastEquitySaved = { equity: perf.equity, dd: perf.currentDD, ts: eqNow };
+    db.saveEquity(perf.equity, perf.peakEquity, perf.currentDD);
+  }
 
   // ─── 7. Persist state ───
   db.setState('risk_engine', riskEngine.exportState());
@@ -775,7 +797,10 @@ app.post('/api/reset', requireAuth, (req, res) => {
   const newEquity = req.body.equity || 100000;
   riskEngine.reset(newEquity);
   Object.keys(researchCooldowns).forEach(k => delete researchCooldowns[k]);
+  Object.keys(technicalCooldowns).forEach(k => delete technicalCooldowns[k]);
+  Object.keys(rejectedSignalCooldowns).forEach(k => delete rejectedSignalCooldowns[k]);
   Object.keys(snapshotCooldowns).forEach(k => delete snapshotCooldowns[k]);
+  lastEquitySaved = { equity: null, dd: null, ts: 0 };
   logs = [];
   db.setState('risk_engine', riskEngine.exportState());
   addLog(`🔄 Full reset to $${newEquity}`, 'info');
@@ -849,6 +874,12 @@ async function start() {
   if (!process.env.GROQ_API_KEY) console.warn('  ⚠️  GROQ_API_KEY not set — macro analysis disabled');
   if (!process.env.GEMMA_API_KEY) console.warn('  ⚠️  GEMMA_API_KEY not set — quant analysis disabled');
 
+  // Bind HTTP port immediately so cloud health checks never time out during candle init
+  app.listen(PORT, '0.0.0.0', () => {
+    addLog(`Nexus Observatory v2.0 running on port ${PORT}`, 'success');
+    console.log(`\n  Dashboard: http://localhost:${PORT}\n`);
+  });
+
   // Fetch initial data
   await initCandleCache();
 
@@ -860,23 +891,17 @@ async function start() {
     refreshAIPlan().catch(err => addLog(`Initial AI plan failed: ${err.message}`, 'error'));
   }
 
-  // AI Plan refresh every 12 hours
+  // AI Plan refresh check every 15 minutes (auto-recovers fallback plans in 15m; full refresh every 12h)
   setInterval(async () => {
     if (aiEngine.needsRefresh(12)) {
       await refreshAIPlan().catch(err => addLog(`AI plan refresh failed: ${err.message}`, 'error'));
     }
-  }, 4 * 60 * 60 * 1000); // Check every 4 hours, only refresh if stale
+  }, 15 * 60 * 1000);
 
   // Auto-start bot loop on startup unless explicitly disabled
   if (process.env.AUTO_START_BOT !== 'false') {
     startBotLoop();
   }
-
-  // Start server
-  app.listen(PORT, '0.0.0.0', () => {
-    addLog(`Nexus Observatory v2.0 running on port ${PORT}`, 'success');
-    console.log(`\n  Dashboard: http://localhost:${PORT}\n`);
-  });
 }
 
 function shutdown(signal) {

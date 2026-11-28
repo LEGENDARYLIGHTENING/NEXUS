@@ -963,10 +963,11 @@ class SignalEngine {
     const closes = candles.map(c => c[4]);
     const lastClose = closes[closes.length - 1];
 
-    // TIER 1: MONO (RSI mean-reversion pullback)
-    // LONG when RSI dips below 45, SHORT when RSI spikes above 55.
+    // TIER 1: MONO (RSI mean-reversion pullback, bounded outside TREND_SHIELD exit zones <=35 / >=65)
+    // LONG when 35 < RSI < 45, SHORT when 55 < RSI < 65.
     const rsi = this.computeRSI(closes);
-    const signalMono = (rsi < 45) ? 'LONG' : (rsi > 55) ? 'SHORT' : null;
+    const signalMono = (rsi > 35 && rsi < 45) ? 'LONG'
+                     : (rsi > 55 && rsi < 65) ? 'SHORT' : null;
 
     // TIER 2: DUO (Trend + RSI confirmation: price on trend side of SMA20 with non-extreme RSI)
     const sma20 = this.computeSMA(closes, 20);

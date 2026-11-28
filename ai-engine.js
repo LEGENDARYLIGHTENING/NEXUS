@@ -335,8 +335,10 @@ class AIEngine {
   constructor(config = {}) {
     this.groqApiKey = config.groqApiKey || process.env.GROQ_API_KEY;
     this.gemmaApiKey = config.gemmaApiKey || process.env.GEMMA_API_KEY; // Google AI Studio
-    this.groqModel = config.groqModel || 'groq/compound';
+    this.groqModel = config.groqModel || 'llama-3.3-70b-versatile';
+    this.groqFallbacks = config.groqFallbacks || ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'];
     this.gemmaModel = config.gemmaModel || 'gemma-4-31b-it';
+    this.gemmaFallbacks = config.gemmaFallbacks || ['gemma-4-31b-it', 'gemma-3-27b-it', 'gemini-2.5-flash'];
     this.lastPlan = null;
     this.lastPlanAt = null;
     this.planHistory = [];
@@ -350,83 +352,119 @@ class AIEngine {
     console.log(`[AI:${type.toUpperCase()}] ${msg}`);
   }
 
-  // ─── GROQ API CALL ───
+  // ─── GROQ API CALL (with automatic model fallback) ───
   async callGroq(prompt, temperature = 0.3) {
     if (!this.groqApiKey) throw new Error('GROQ_API_KEY not set');
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 30000);
-    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${this.groqApiKey}`,
-        'Content-Type': 'application/json',
-      },
-      signal: controller.signal,
-      body: JSON.stringify({
-        model: this.groqModel,
-        messages: [{ role: 'user', content: prompt }],
-        temperature,
-        max_tokens: 2000,
-        response_format: { type: 'json_object' },
-      }),
-    });
-    clearTimeout(timeout);
+    const models = [...new Set([this.groqModel, ...this.groqFallbacks])];
+    let lastError = null;
 
-    if (!res.ok) {
-      const err = await res.text();
-      throw new Error(`Groq API error ${res.status}: ${err}`);
+    for (const model of models) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 30000);
+      try {
+        const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${this.groqApiKey}`,
+            'Content-Type': 'application/json',
+          },
+          signal: controller.signal,
+          body: JSON.stringify({
+            model,
+            messages: [{ role: 'user', content: prompt }],
+            temperature,
+            max_tokens: 2000,
+            response_format: { type: 'json_object' },
+          }),
+        });
+        clearTimeout(timeout);
+
+        if (!res.ok) {
+          const err = await res.text();
+          lastError = new Error(`Groq API error ${res.status} (${model}): ${err}`);
+          continue;
+        }
+
+        const data = await res.json();
+        const text = data.choices?.[0]?.message?.content;
+        if (!text) {
+          lastError = new Error(`Groq returned empty response (${model})`);
+          continue;
+        }
+        const startIndex = text.indexOf('{');
+        const endIndex = text.lastIndexOf('}');
+        const clean = (startIndex !== -1 && endIndex !== -1) ? text.substring(startIndex, endIndex + 1) : text;
+        return JSON.parse(clean);
+      } catch (err) {
+        clearTimeout(timeout);
+        lastError = err;
+      }
     }
-
-    const data = await res.json();
-    const text = data.choices?.[0]?.message?.content;
-    if (!text) throw new Error('Groq returned empty response');
-    return JSON.parse(text);
+    throw lastError || new Error('All Groq models failed');
   }
 
-  // ─── GEMMA 4 API CALL (Google AI Studio) ───
+  // ─── GEMMA / GEMINI API CALL (Google AI Studio with fallback) ───
   async callGemma(prompt, temperature = 0.2) {
     if (!this.gemmaApiKey) throw new Error('GEMMA_API_KEY not set');
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 45000);
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${this.gemmaModel}:generateContent?key=${this.gemmaApiKey}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            temperature,
-            maxOutputTokens: 2000,
-            responseMimeType: 'application/json',
-          },
-        }),
+    const models = [...new Set([this.gemmaModel, ...this.gemmaFallbacks])];
+    let lastError = null;
+
+    for (const model of models) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 45000);
+      try {
+        const generationConfig = {
+          temperature,
+          maxOutputTokens: 2000,
+        };
+        if (!model.startsWith('gemma-3')) {
+          generationConfig.responseMimeType = 'application/json';
+        }
+
+        const res = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${this.gemmaApiKey}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              contents: [{ parts: [{ text: prompt }] }],
+              generationConfig,
+            }),
+          }
+        );
+        clearTimeout(timeout);
+
+        if (!res.ok) {
+          const err = await res.text();
+          lastError = new Error(`Gemma API error ${res.status} (${model}): ${err}`);
+          continue;
+        }
+
+        const data = await res.json();
+        const parts = data.candidates?.[0]?.content?.parts || [];
+        const textPart = parts.find(p => !p.thought && p.text) || parts[parts.length - 1];
+        const text = textPart?.text;
+        if (!text) {
+          lastError = new Error(`Gemma returned empty response (${model})`);
+          continue;
+        }
+
+        const startIndex = text.indexOf('{');
+        const endIndex = text.lastIndexOf('}');
+        if (startIndex === -1 || endIndex === -1) {
+          lastError = new Error(`Invalid JSON format from ${model}: ${text.substring(0, 50)}...`);
+          continue;
+        }
+        return JSON.parse(text.substring(startIndex, endIndex + 1));
+      } catch (err) {
+        clearTimeout(timeout);
+        lastError = err;
       }
-    );
-    clearTimeout(timeout);
-
-    if (!res.ok) {
-      const err = await res.text();
-      throw new Error(`Gemma API error ${res.status}: ${err}`);
     }
-
-    const data = await res.json();
-    const parts = data.candidates?.[0]?.content?.parts || [];
-    const textPart = parts.find(p => !p.thought && p.text) || parts[parts.length - 1];
-    const text = textPart?.text;
-    if (!text) throw new Error('Gemma returned empty response');
-
-    // Robust JSON extraction
-    const startIndex = text.indexOf('{');
-    const endIndex = text.lastIndexOf('}');
-    if (startIndex === -1 || endIndex === -1) {
-      throw new Error(`Invalid JSON format from Gemma: ${text.substring(0, 50)}...`);
-    }
-    const clean = text.substring(startIndex, endIndex + 1);
-    return JSON.parse(clean);
+    throw lastError || new Error('All Gemma/Gemini models failed');
   }
 
   // ─── SAFE CALL WITH FALLBACK ───
@@ -510,11 +548,44 @@ class AIEngine {
       ),
     ]);
 
-    // ─── STEP 2: Synthesize with Groq (fast) ───
+    // ─── STEP 2: Synthesize with Groq (or deterministic merge if Synthesizer call fails) ───
+    const groqOk = groqResult.regime_confidence > 0;
+    const gemmaOk = gemmaResult.strategy_confidence > 0;
+    const deterministicFallback = (groqOk || gemmaOk) ? {
+      plan_date: new Date().toISOString(),
+      plan_version: 'hybrid-local-v2',
+      final_regime: groqOk ? groqResult.regime : 1,
+      final_regime_label: groqOk ? groqResult.regime_label : 'NEUTRAL',
+      regime_source: groqOk ? 'groq' : 'fallback',
+      final_strategy: (groqOk && groqResult.regime === 0) ? 'MONO' : (gemmaOk ? gemmaResult.recommended_strategy : 'DUO'),
+      strategy_source: gemmaOk ? 'gemma' : 'fallback',
+      final_risk_params: {
+        kelly_fraction: gemmaResult.kelly_adjustment?.recommended_fraction ?? 0.20,
+        per_trade_risk_pct: gemmaResult.risk_adjustments?.per_trade_risk_pct ?? 1.0,
+        portfolio_risk_cap_pct: gemmaResult.risk_adjustments?.portfolio_risk_cap_pct ?? 4.0,
+        stop_multiplier: gemmaResult.risk_adjustments?.stop_multiplier ?? 2.5,
+        min_rr: gemmaResult.risk_adjustments?.min_rr ?? 2.0,
+      },
+      coins_to_watch_today: (gemmaResult.coin_prioritization?.prioritize || []).map(p => ({
+        coin: p.coin,
+        bias: 'long',
+        narrative_score: groqResult.narrative_scores?.majors?.score ?? 50,
+        signal_quality: p.signal_quality || 'medium',
+        why: p.reason,
+      })),
+      coins_to_avoid_today: gemmaResult.coin_prioritization?.avoid || [],
+      macro_alerts_active: groqResult.macro_alerts || [],
+      '24h_outlook': groqResult.groq_summary || gemmaResult.gemma_summary || 'Local deterministic synthesis.',
+      ai_edge_today: groqResult.regime_reasoning || gemmaResult.strategy_reasoning || 'Partial AI layer synthesis.',
+      conflicts_found: [],
+      confidence_overall: Math.max(groqOk ? (groqResult.confidence_score || 50) / 100 : 0, gemmaOk ? (gemmaResult.confidence_score || 50) / 100 : 0) * 0.8,
+      next_review: 'in 6 hours',
+    } : this.buildFallbackPlan('Synthesizer failed');
+
     let finalPlan = await this.safeCall(
       () => this.callGroq(buildSynthesizerPrompt(groqResult, gemmaResult, currentConfig), 0.2),
       'Synthesizer',
-      this.buildFallbackPlan('Synthesizer failed')
+      deterministicFallback
     );
 
     // ─── HARD OVERRIDE ENFORCEMENT ───
@@ -548,10 +619,13 @@ class AIEngine {
   }
 
   // ─── CHECK IF PLAN NEEDS REFRESH ───
-  // Returns true if no plan exists or plan is older than maxAgeHours
+  // Retries every 15 minutes when on a 0%-confidence fallback plan; otherwise every maxAgeHours
   needsRefresh(maxAgeHours = 24) {
-    if (!this.lastPlanAt) return true;
+    if (!this.lastPlanAt || !this.lastPlan) return true;
     const ageMs = Date.now() - this.lastPlanAt;
+    if (this.lastPlan.plan_version === 'fallback-v2' || (this.lastPlan.confidence_overall || 0) <= 0) {
+      return ageMs > 15 * 60 * 1000;
+    }
     return ageMs > maxAgeHours * 60 * 60 * 1000;
   }
 
