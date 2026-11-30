@@ -494,7 +494,7 @@ function _botTickInner() {
 
     if (!candles || candles.length < 30) continue;
 
-    const result = signalEngine.evaluate(coin.id, coin.group, candles, riskEngine.minRR);
+    const result = signalEngine.evaluate(coin.id, coin.group, candles, riskEngine.minRR, candleCache['BTC']);
     if (!result) continue;
 
     // Record battle stats for ALL coins every tick so open virtual positions can settle
@@ -563,6 +563,7 @@ function _botTickInner() {
       if (!coin) continue;
       if (avoidCoins.has(coin.id) || avoidCoins.has(watch.coin)) continue;
       if (riskEngine.openPositions.some(p => p.coin === coin.id)) continue;
+      if (technicalCooldowns[coin.id] && (now - technicalCooldowns[coin.id]) < TECHNICAL_COOLDOWN_MS) continue;
       if (watch.signal_quality === 'low') continue;
       if (researchCooldowns[coin.id] && (now - researchCooldowns[coin.id]) < RESEARCH_COOLDOWN_MS) continue;
 
@@ -572,6 +573,7 @@ function _botTickInner() {
       if (!direction) continue;
 
       const candles = candleCache[coin.id];
+      if (!signalEngine.confirmResearchSignal(coin.id, direction, candles, candleCache['BTC'])) continue;
       const atr = candles ? signalEngine.computeATR(candles) : null;
       const lastPrice = livePrices[coin.id];
       if (!atr || !lastPrice) continue;

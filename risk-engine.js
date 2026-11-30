@@ -4,7 +4,8 @@
 // ATR stops, regime overlay, risk parity, group caps, DD brakes
 // ═══════════════════════════════════════════════════════════════
 
-const config = require('./config');
+const globalConfig = require('./config');
+const config = globalConfig;
 
 class RiskEngine {
   constructor(config = {}) {
@@ -48,6 +49,15 @@ class RiskEngine {
     this.tdsLocked = 0;         // Cumulative 1% TDS deducted (when tdsRate > 0)
     this.tdsRate = config.tdsRate !== undefined ? config.tdsRate : 0; // 0 for futures/perps; 0.01 for spot TDS
     this.totalFeesPaid = 0;     // Cumulative Binance fees (0.075% BNB rate)
+    this.slippageRate = config.slippageRate !== undefined
+      ? config.slippageRate
+      : (globalConfig?.EXECUTION?.SLIPPAGE_RATE ?? 0.0005);
+    this.useTrendShield = config.useTrendShield !== undefined
+      ? config.useTrendShield
+      : (globalConfig?.FEATURES?.USE_TREND_SHIELD ?? false);
+    this.useDelayedTrailing = config.useDelayedTrailing !== undefined
+      ? config.useDelayedTrailing
+      : (globalConfig?.FEATURES?.USE_DELAYED_TRAILING ?? true);
 
     // ─── FORTRESS & HYBRID COMPOUNDER ───
     this.baseBudget = config.baseBudget !== undefined ? config.baseBudget : this.equity;
@@ -302,6 +312,7 @@ class RiskEngine {
       source: sized.source || 'TECHNICAL',
       entry: sized.entry,
       stop: sized.stop,
+      initialStop: sized.stop,
       target: sized.target,
       qty: sized.qty,
       riskCash: sized.riskCash,
@@ -398,12 +409,17 @@ class RiskEngine {
       const hitStop = isLong ? price <= pos.stop : price >= pos.stop;
       const hitTarget = isLong ? price >= pos.target : price <= pos.target;
 
-      // Check Trend-Shield Invalidation (Passed candles from checkPositions arg)
-      const trendInvalidReason = this.checkTrendInvalidation(pos, this.candleCache ? this.candleCache[pos.coin] : null);
+      // Optional Trend-Shield Invalidation (disabled by default in V3)
+      const trendInvalidReason = this.useTrendShield
+        ? this.checkTrendInvalidation(pos, this.candleCache ? this.candleCache[pos.coin] : null)
+        : null;
 
       if (hitStop || hitTarget || trendInvalidReason) {
         const exitType = hitStop ? 'stop' : hitTarget ? 'target' : 'trend_shield';
-        const exitPrice = hitStop ? pos.stop : hitTarget ? pos.target : price;
+        const rawExitPrice = hitStop ? pos.stop : hitTarget ? pos.target : price;
+        // Apply realistic adverse slippage on market/stop exits; limit target fills at pos.target
+        const slip = (exitType === 'target') ? 0 : (this.slippageRate || 0);
+        const exitPrice = isLong ? rawExitPrice * (1 - slip) : rawExitPrice * (1 + slip);
         const pnl = (exitPrice - pos.entry) * pos.qty * (isLong ? 1 : -1);
         const rResult = pnl / pos.riskCash;
 
@@ -595,23 +611,38 @@ class RiskEngine {
   }
 
   /**
-   * Update trailing stop (ATR-based)
+   * Update trailing stop (ATR-based, V3: activates after +1.0R favorable move)
    */
   updateTrailingStops(prices, atrValues) {
+    const activateR = globalConfig?.EXECUTION?.TRAILING_ACTIVATE_R ?? 1.0;
+    const trailMult = globalConfig?.EXECUTION?.TRAILING_ATR_MULT ?? 2.0;
+
     for (const pos of this.openPositions) {
       const price = prices[pos.coin];
       const atr = atrValues[pos.coin];
       if (!price || !atr) continue;
 
-      if (pos.direction === 'LONG') {
-        const newStop = price - 2.5 * atr;
-        if (newStop > pos.stop) {
-          pos.stop = newStop;
+      const isLong = pos.direction === 'LONG';
+      if (this.useDelayedTrailing) {
+        const initialRisk = Math.abs(pos.entry - (pos.initialStop ?? pos.stop));
+        const favMove = isLong ? (price - pos.entry) : (pos.entry - price);
+        if (initialRisk <= 0 || favMove < activateR * initialRisk) {
+          continue; // Let trade breathe until +1.0R before tightening stop
+        }
+        // Once +1.0R is reached, lock in at least breakeven + round-trip fee buffer (0.15%)
+        const beStop = isLong ? pos.entry * 1.0015 : pos.entry * 0.9985;
+        const atrStop = isLong ? price - trailMult * atr : price + trailMult * atr;
+        const candidate = isLong ? Math.max(beStop, atrStop) : Math.min(beStop, atrStop);
+        if ((isLong && candidate > pos.stop) || (!isLong && candidate < pos.stop)) {
+          pos.stop = candidate;
         }
       } else {
-        const newStop = price + 2.5 * atr;
-        if (newStop < pos.stop) {
-          pos.stop = newStop;
+        if (isLong) {
+          const newStop = price - 2.5 * atr;
+          if (newStop > pos.stop) pos.stop = newStop;
+        } else {
+          const newStop = price + 2.5 * atr;
+          if (newStop < pos.stop) pos.stop = newStop;
         }
       }
     }
@@ -820,11 +851,84 @@ class SignalEngine {
   }
 
   /**
+   * Aggregate 1h candles into higher-timeframe candles (e.g. factor = 4 -> 4h)
+   */
+  aggregateCandles(candles, factor = 4) {
+    if (!candles || candles.length < factor) return [];
+    const agg = [];
+    for (let i = 0; i + factor <= candles.length; i += factor) {
+      const slice = candles.slice(i, i + factor);
+      agg.push([
+        slice[0][0],
+        slice[0][1],
+        Math.max(...slice.map(c => c[2])),
+        Math.min(...slice.map(c => c[3])),
+        slice[slice.length - 1][4],
+        slice.reduce((s, c) => s + (c[5] || 0), 0),
+      ]);
+    }
+    return agg;
+  }
+
+  /**
+   * Compute 4h higher-timeframe trend bias from 1h candles
+   */
+  getHTFTrend(candles) {
+    const htf = this.aggregateCandles(candles, 4);
+    if (htf.length < 15) return { bias: 'NEUTRAL', ema9: null, ema21: null, rsi: 50 };
+    const closes4h = htf.map(c => c[4]);
+    const last4h = closes4h[closes4h.length - 1];
+    const ema9 = this.computeEMA(closes4h, 9);
+    const ema21 = this.computeEMA(closes4h, Math.min(21, closes4h.length));
+    const rsi4h = this.computeRSI(closes4h, Math.min(14, closes4h.length - 1));
+    let bias = 'NEUTRAL';
+    if (last4h > ema21 && ema9 > ema21) bias = 'BULL';
+    else if (last4h < ema21 && ema9 < ema21) bias = 'BEAR';
+    return { bias, ema9, ema21, rsi: rsi4h, last4h };
+  }
+
+  /**
+   * Confirm AI RESEARCH signals against 1h technicals & 4h HTF so LLM picks don't enter blindly
+   */
+  confirmResearchSignal(coinId, direction, candles, btcCandles = null) {
+    if (!candles || candles.length < 30) return false;
+    const closes = candles.map(c => c[4]);
+    const lastClose = closes[closes.length - 1];
+    const rsi = this.computeRSI(closes);
+    const sma20 = this.computeSMA(closes, 20);
+    const htf = this.getHTFTrend(candles);
+
+    if (direction === 'LONG') {
+      if (rsi <= 35 || rsi > 62) return false; // Avoid falling knives (<=35) & overbought spikes (>62)
+      if (htf.bias === 'BEAR') return false; // Never fight confirmed 4h bear trend on LLM bias
+      if (lastClose < sma20) return false; // Require 1h price above SMA20
+      if (coinId !== 'BTC' && btcCandles && btcCandles.length >= 60) {
+        const btcHtf = this.getHTFTrend(btcCandles);
+        if (btcHtf.bias === 'BEAR' && btcHtf.rsi < 42) return false;
+      }
+      return true;
+    }
+
+    if (direction === 'SHORT') {
+      if (rsi >= 65 || rsi < 38) return false; // Avoid shorting squeezes (>=65) & oversold crashes (<38)
+      if (htf.bias === 'BULL') return false; // Never fight confirmed 4h bull trend on LLM bias
+      if (lastClose > sma20) return false; // Require 1h price below SMA20
+      if (coinId !== 'BTC' && btcCandles && btcCandles.length >= 60) {
+        const btcHtf = this.getHTFTrend(btcCandles);
+        if (btcHtf.bias === 'BULL' && btcHtf.rsi > 58) return false;
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  /**
    * SIGNAL QUALITY SCORE (0–100) — advanced filtration / ranking.
-   * Combines: trend alignment, momentum strength, volatility fitness,
+   * Combines: 1h+4h trend alignment, momentum strength, volatility fitness,
    * volume confirmation, structure alignment, sentiment support.
    */
-  scoreSignal(direction, candles, sentiment) {
+  scoreSignal(direction, candles, sentiment, btcCandles = null) {
     if (!candles || candles.length < 50) return 0;
     const closes = candles.map(c => c[4]);
     const highs  = candles.map(c => c[2]);
@@ -833,16 +937,24 @@ class SignalEngine {
     const last   = closes[closes.length - 1];
     const isLong = direction === 'LONG';
 
-    // 1. Trend alignment (EMA50 & EMA200 agree) — 25 pts
-    const ema50  = this.computeEMA(closes, 50);
-    const ema200 = this.computeEMA(closes, Math.min(200, closes.length - 1));
+    // 1. Trend alignment (1h EMA50 + synthetic 4h HTF or slow EMA) — 25 pts
+    const ema50 = this.computeEMA(closes, 50);
+    const htf = this.getHTFTrend(candles);
     let trendPts = 0;
     if (isLong) {
-      if (last > ema50)  trendPts += 12.5;
-      if (ema50 > ema200) trendPts += 12.5;
+      if (last > ema50) trendPts += 12.5;
+      if (htf.bias === 'BULL') trendPts += 12.5;
+      else if (htf.bias === 'NEUTRAL' && ema50 > this.computeEMA(closes, Math.min(100, closes.length - 1))) trendPts += 6.25;
     } else {
-      if (last < ema50)  trendPts += 12.5;
-      if (ema50 < ema200) trendPts += 12.5;
+      if (last < ema50) trendPts += 12.5;
+      if (htf.bias === 'BEAR') trendPts += 12.5;
+      else if (htf.bias === 'NEUTRAL' && ema50 < this.computeEMA(closes, Math.min(100, closes.length - 1))) trendPts += 6.25;
+    }
+    if (btcCandles && btcCandles.length >= 60) {
+      const btcHtf = this.getHTFTrend(btcCandles);
+      if ((isLong && btcHtf.bias === 'BEAR') || (!isLong && btcHtf.bias === 'BULL')) {
+        trendPts = Math.max(0, trendPts - 6);
+      }
     }
 
     // 2. Momentum / RSI room-to-run & pullback fitness — 20 pts
@@ -957,28 +1069,56 @@ class SignalEngine {
    * THE STRATEGY BATTLE Evaluation
    * Simultaneously evaluates 3 tiers of indicator complexity
    */
-  evaluate(coinId, group, candles, minRR = 2.0) {
+  evaluate(coinId, group, candles, minRR = 2.0, btcCandles = null) {
     if (!candles || candles.length < 50) return null;
 
     const closes = candles.map(c => c[4]);
     const lastClose = closes[closes.length - 1];
+    const useHTF = globalConfig?.FEATURES?.USE_HTF_FILTER ?? true;
+    const htf = useHTF ? this.getHTFTrend(candles) : { bias: 'NEUTRAL', rsi: 50 };
+    const btcHtf = (useHTF && coinId !== 'BTC' && btcCandles && btcCandles.length >= 60)
+      ? this.getHTFTrend(btcCandles)
+      : { bias: 'NEUTRAL', rsi: 50 };
 
     // TIER 1: MONO (RSI mean-reversion pullback, bounded outside TREND_SHIELD exit zones <=35 / >=65)
     // LONG when 35 < RSI < 45, SHORT when 55 < RSI < 65.
     const rsi = this.computeRSI(closes);
-    const signalMono = (rsi > 35 && rsi < 45) ? 'LONG'
-                     : (rsi > 55 && rsi < 65) ? 'SHORT' : null;
+    let signalMono = (rsi > 35 && rsi < 45) ? 'LONG'
+                   : (rsi > 55 && rsi < 65) ? 'SHORT' : null;
 
-    // TIER 2: DUO (Trend + RSI confirmation: price on trend side of SMA20 with non-extreme RSI)
+    // TIER 2: DUO (4h Trend-Aligned Pullback: buy 1h dips in 4h bull, sell 1h rips in 4h bear)
     const sma20 = this.computeSMA(closes, 20);
-    const signalDuo = (lastClose > sma20 && rsi >= 48 && rsi <= 68) ? 'LONG'
-                    : (lastClose < sma20 && rsi <= 52 && rsi >= 32) ? 'SHORT' : null;
+    let signalDuo = (htf.bias === 'BULL' && rsi > 35 && rsi < 48) ? 'LONG'
+                  : (htf.bias === 'BEAR' && rsi < 65 && rsi > 52) ? 'SHORT'
+                  : (!useHTF && lastClose > sma20 && rsi >= 48 && rsi <= 68) ? 'LONG'
+                  : (!useHTF && lastClose < sma20 && rsi <= 52 && rsi >= 32) ? 'SHORT' : null;
 
-    // TIER 3: QUAD (Multi-filter trend + momentum continuation)
-    const ema9 = this.computeEMA(closes, 9);
+    // TIER 3: QUAD (Strict 4h Trend + 1h EMA50 Value Pullback)
     const ema50 = this.computeEMA(closes, 50);
-    const signalQuad = (lastClose > ema50 && ema9 > sma20 && rsi >= 45 && rsi <= 68) ? 'LONG'
-                     : (lastClose < ema50 && ema9 < sma20 && rsi <= 55 && rsi >= 32) ? 'SHORT' : null;
+    let signalQuad = (htf.bias === 'BULL' && lastClose > ema50 && rsi > 38 && rsi < 50) ? 'LONG'
+                   : (htf.bias === 'BEAR' && lastClose < ema50 && rsi < 62 && rsi > 50) ? 'SHORT'
+                   : (!useHTF && lastClose > ema50 && rsi >= 45 && rsi <= 68) ? 'LONG'
+                   : (!useHTF && lastClose < ema50 && rsi <= 55 && rsi >= 32) ? 'SHORT' : null;
+
+    // V3 HTF & BTC macro guardrails: avoid catching falling knives or fighting strong 4h BTC trends
+    if (useHTF) {
+      const filterDir = (dir, strictHTF) => {
+        if (!dir) return null;
+        if (dir === 'LONG') {
+          if (strictHTF && htf.bias === 'BEAR') return null;
+          if (!strictHTF && htf.bias === 'BEAR' && lastClose < ema50 * 0.97) return null;
+          if (btcHtf.bias === 'BEAR' && btcHtf.rsi < 42) return null;
+        } else {
+          if (strictHTF && htf.bias === 'BULL') return null;
+          if (!strictHTF && htf.bias === 'BULL' && lastClose > ema50 * 1.03) return null;
+          if (btcHtf.bias === 'BULL' && btcHtf.rsi > 58) return null;
+        }
+        return dir;
+      };
+      signalMono = filterDir(signalMono, false);
+      signalDuo = filterDir(signalDuo, true);
+      signalQuad = filterDir(signalQuad, true);
+    }
 
     const atr = this.computeATR(candles);
     const entry = lastClose;
@@ -998,7 +1138,7 @@ class SignalEngine {
 
     // ─── SIGNAL QUALITY SCORE GATE ───
     const sentiment = this.currentSentiment[coinId];
-    const quality = this.scoreSignal(finalDirection, candles, sentiment);
+    const quality = this.scoreSignal(finalDirection, candles, sentiment, btcCandles);
     if (quality.total < this.minQualityScore) {
       return {
         results,

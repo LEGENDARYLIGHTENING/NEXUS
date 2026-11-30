@@ -280,4 +280,45 @@ describe('Bug fixes: RiskEngine & SignalEngine integrity', () => {
     expect(sized.approved).toBe(true);
     expect(sized.rr).toBeGreaterThanOrEqual(2.5 - 1e-9);
   });
+
+  test('V3 delayed trailing activates at +1R, trend_shield defaults off, and stop slippage applies adversely', () => {
+    const engine = new RiskEngine({ equity: 100000, slippageRate: 0.001, useDelayedTrailing: true, useTrendShield: false });
+    const pos = engine.openPosition({
+      approved: true, coin: 'BTC', group: 'majors', direction: 'LONG', source: 'TECHNICAL',
+      entry: 50000, stop: 49000, target: 52500, qty: 0.5, riskCash: 500, notional: 25000, rr: 2.5,
+    });
+    expect(pos.initialStop).toBe(49000);
+
+    // +1.0R move (51000) should NOT move stop yet under 1.5R delayed trailing
+    engine.updateTrailingStops({ BTC: 51000 }, { BTC: 400 });
+    expect(pos.stop).toBe(49000);
+
+    // +1.6R move (51600) activates trailing & locks at least breakeven + fee buffer
+    engine.updateTrailingStops({ BTC: 51600 }, { BTC: 400 });
+    expect(pos.stop).toBeGreaterThanOrEqual(50000 * 1.0015);
+
+    // Trend shield disabled by default -> no exit when RSI < 35 unless stop/target hit
+    const bearCandles = Array.from({ length: 30 }, (_, i) => [i, 50000 - i * 500, 50100 - i * 500, 49900 - i * 500, 50000 - i * 500, 1000]);
+    engine.candleCache = { BTC: bearCandles };
+    const noClose = engine.checkPositions({ BTC: 50800 });
+    expect(noClose).toHaveLength(0);
+
+    // Hit trailed stop -> adverse slippage reduces exitPrice
+    const stopClose = engine.checkPositions({ BTC: pos.stop });
+    expect(stopClose).toHaveLength(1);
+    expect(stopClose[0].exitPrice).toBeCloseTo(pos.stop * 0.999, 2);
+  });
+
+  test('V3 SignalEngine synthesizes 4h HTF trend and confirmResearchSignal blocks overbought/bear chases', () => {
+    const sig = new SignalEngine();
+    // 100 hourly candles in strong downtrend -> 4h HTF bias should be BEAR
+    const down = Array.from({ length: 100 }, (_, i) => [i * 3600000, 200 - i, 201 - i, 199 - i, 200 - i, 1000]);
+    expect(sig.getHTFTrend(down).bias).toBe('BEAR');
+    expect(sig.confirmResearchSignal('ETH', 'LONG', down)).toBe(false);
+
+    // 100 hourly candles in strong uptrend -> RSI > 65 overbought LONG chased blocked
+    const up = Array.from({ length: 100 }, (_, i) => [i * 3600000, 100 + i, 101 + i, 99 + i, 100 + i, 1000]);
+    expect(sig.getHTFTrend(up).bias).toBe('BULL');
+    expect(sig.confirmResearchSignal('ETH', 'LONG', up)).toBe(false);
+  });
 });

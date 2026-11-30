@@ -176,13 +176,13 @@ OPEN POSITIONS RIGHT NOW:
 ${JSON.stringify(openPositions, null, 2)}
 
 YOUR ANALYSIS FRAMEWORK:
-- Minimum 20 trades required before switching from MONO (default safe mode)
+- DUO (4h trend-aligned pullback) is the recommended default mode for both normal and cautious markets; only select MONO if Strategy Battle shows MONO outperforming or if 4h trends are completely absent
 - Use Wilson Score Interval to assess if win rate is statistically significant
 - If consecutive losses >= 4: recommend reducing Kelly fraction by 25%
-- If Sharpe < 0.5 over last 20 trades: recommend MONO mode regardless of regime
-- If max drawdown is within 5% of the DD kill level: recommend immediate MONO + 50% size reduction
+- If Sharpe < 0.5 over last 20 trades: stay in DUO or QUAD (higher selectivity) and reduce per-trade risk rather than forcing loose MONO entries
+- If max drawdown is within 5% of the DD kill level: recommend 50% size reduction and higher min_rr (2.5)
 - ATR expansion means volatility is rising — widen stops, reduce size
-- Do not recommend QUAD unless: win rate > 52%, avg R > 1.8, Sharpe > 1.0, regime is RISK-ON
+- Do not recommend QUAD unless: win rate > 52%, avg R > 1.8, Sharpe > 1.0, or 4h trends are strongly established
 
 REQUIRED OUTPUT — respond ONLY with this exact JSON structure:
 
@@ -661,7 +661,7 @@ class AIEngine {
 
   // ─── GET STRATEGY ───
   getCurrentStrategy() {
-    return this.lastPlan?.final_strategy ?? 'MONO';
+    return this.lastPlan?.final_strategy ?? 'DUO';
   }
 
   // ─── GET RISK PARAMS ───

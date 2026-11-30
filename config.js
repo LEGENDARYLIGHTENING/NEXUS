@@ -1,10 +1,20 @@
 module.exports = {
-  // V2 Feature Flags
+  // V2 / V3 Feature Flags
   FEATURES: {
     USE_BAYESIAN_KELLY: true,
     USE_DTL_CONSTRAINT: true,
     USE_REGIME_OVERLAY: true,
     USE_CONFIDENCE_WEIGHTING: false,
+    USE_TREND_SHIELD: false,       // Disabled in V3: exit on stop/delayed-trail/target instead of RSI extremes
+    USE_DELAYED_TRAILING: true,    // Only trail ATR stop after +1.0R favorable move
+    USE_HTF_FILTER: true,          // 4h synthetic trend + BTC macro alignment
+  },
+
+  // Execution Realism (Paper Trading)
+  EXECUTION: {
+    SLIPPAGE_RATE: 0.0005,         // 0.05% adverse slippage on market/stop exits
+    TRAILING_ACTIVATE_R: 1.5,      // Activate trailing stop after +1.5R (lets winners run toward target)
+    TRAILING_ATR_MULT: 2.5,        // Trail distance once activated
   },
   
   // Bayesian Kelly Params
