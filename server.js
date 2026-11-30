@@ -113,6 +113,7 @@ let wsConnected = false;
 let restPollTimer = null;
 let logs = [];
 let lastOverlayPoll = 0;
+let lastKlineRetry = 0;
 let manualRegimeOverride = null; // { level, setAt } — respected until next AI plan refresh
 let lastEquitySaved = { equity: null, dd: null, ts: 0 };
 const snapshotCooldowns = {}; // { coinId: timestamp }
@@ -262,9 +263,11 @@ function connectBinanceWS() {
           const price = parseFloat(k.c);
           livePrices[coin.id] = price;
 
-          // Update candle cache
-          if (candleCache[coin.id]) {
-            const lastCandle = candleCache[coin.id][candleCache[coin.id].length - 1];
+          // Update candle cache (initialize if REST boot fetch missed this coin)
+          if (!candleCache[coin.id]) {
+            candleCache[coin.id] = [];
+          }
+          const lastCandle = candleCache[coin.id][candleCache[coin.id].length - 1];
             if (lastCandle && lastCandle[0] === k.t) {
               // Update current candle
               lastCandle[2] = Math.max(lastCandle[2], parseFloat(k.h));
@@ -282,7 +285,6 @@ function connectBinanceWS() {
             if (k.x) {
               db.saveCandles(coin.id, candleCache[coin.id]);
             }
-          }
         }
       } catch (err) {
         // Ignore parse errors
@@ -346,6 +348,26 @@ function _botTickInner() {
   if (Date.now() - lastOverlayPoll >= 5 * 60 * 1000) {
     lastOverlayPoll = Date.now();
     regimeOverlay.pollBinance(COINS).catch(err => console.error(err));
+  }
+
+  // Backfill any coin missing historical candles (e.g. if boot REST fetch failed transiently)
+  if (Date.now() - lastKlineRetry >= 2 * 60 * 1000) {
+    const missing = COINS.filter(c => !candleCache[c.id] || candleCache[c.id].length < 50);
+    if (missing.length > 0) {
+      lastKlineRetry = Date.now();
+      (async () => {
+        for (const coin of missing) {
+          const candles = await fetchKlines(coin.symbol, '1h', 100);
+          if (candles) {
+            candleCache[coin.id] = candles;
+            livePrices[coin.id] = candles[candles.length - 1][4];
+            db.saveCandles(coin.id, candles);
+            addLog(`Backfilled ${candles.length} candles for ${coin.id} @ $${livePrices[coin.id].toFixed(2)}`, 'info');
+          }
+          await new Promise(r => setTimeout(r, 250));
+        }
+      })().catch(() => {});
+    }
   }
 
   // ─── 0. Daily Reset ───
