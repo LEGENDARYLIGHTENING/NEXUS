@@ -472,7 +472,7 @@ function _botTickInner() {
 
     if (!candles || candles.length < 30) continue;
 
-    const result = signalEngine.evaluate(coin.id, coin.group, candles);
+    const result = signalEngine.evaluate(coin.id, coin.group, candles, riskEngine.minRR);
     if (!result) continue;
 
     // Record battle stats for ALL coins every tick so open virtual positions can settle
@@ -521,8 +521,13 @@ function _botTickInner() {
         );
       }
     } else {
-      db.saveSignal(signal, false, sized.reason);
-      addLog(`⚠️ ${signal.coin} ${signal.direction} rejected: ${sized.reason}`, 'warn');
+      const rejKey = `${signal.coin}|${signal.direction}|${sized.reason || ''}`;
+      const nowTs = Date.now();
+      if (!rejectedSignalCooldowns[rejKey] || (nowTs - rejectedSignalCooldowns[rejKey]) >= REJECTED_SIGNAL_COOLDOWN_MS) {
+        rejectedSignalCooldowns[rejKey] = nowTs;
+        db.saveSignal(signal, false, sized.reason);
+        addLog(`⚠️ ${signal.coin} ${signal.direction} rejected: ${sized.reason}`, 'warn');
+      }
     }
   }
 

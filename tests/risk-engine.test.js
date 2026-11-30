@@ -253,4 +253,31 @@ describe('Bug fixes: RiskEngine & SignalEngine integrity', () => {
     ai.lastPlanAt = Date.now() - (20 * 60 * 1000);
     expect(ai.needsRefresh(12)).toBe(false);
   });
+
+  test('SignalEngine.evaluate scales target to dynamic minRR >= 2.5 so RiskEngine does not deadlock', () => {
+    config.FEATURES.USE_BAYESIAN_KELLY = false;
+    config.FEATURES.USE_DTL_CONSTRAINT = false;
+    config.FEATURES.USE_REGIME_OVERLAY = false;
+
+    const sig = new SignalEngine();
+    sig.activeStrategy = 'MONO';
+    sig.minQualityScore = 40;
+    const candles = [];
+    let p = 100;
+    for (let i = 0; i < 50; i++) {
+      p += 0.8;
+      candles.push([i * 3600000, p - 0.5, p + 0.6, p - 0.7, p, 1000]);
+    }
+    for (let i = 50; i < 60; i++) {
+      p -= 1.2;
+      candles.push([i * 3600000, p + 0.5, p + 0.7, p - 0.6, p, 1500]);
+    }
+
+    const res = sig.evaluate('FET', 'AI', candles, 2.5);
+    expect(res.direction).toBe('LONG');
+    const engine = new RiskEngine({ equity: 100000, minRR: 2.5 });
+    const sized = engine.sizePosition(res);
+    expect(sized.approved).toBe(true);
+    expect(sized.rr).toBeGreaterThanOrEqual(2.5 - 1e-9);
+  });
 });

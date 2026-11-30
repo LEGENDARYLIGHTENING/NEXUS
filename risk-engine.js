@@ -957,7 +957,7 @@ class SignalEngine {
    * THE STRATEGY BATTLE Evaluation
    * Simultaneously evaluates 3 tiers of indicator complexity
    */
-  evaluate(coinId, group, candles) {
+  evaluate(coinId, group, candles, minRR = 2.0) {
     if (!candles || candles.length < 50) return null;
 
     const closes = candles.map(c => c[4]);
@@ -1020,6 +1020,10 @@ class SignalEngine {
     const qualityBoost = ((quality.total - this.minQualityScore) / 100) * 0.15;
     const winProb = Math.min(0.70, baseWin + Math.max(0, qualityBoost));
 
+    const targetRR = Math.max(2.0, Number(minRR) || 2.0);
+    const stopDist = 2.5 * atr;
+    const targetDist = stopDist * targetRR;
+
     return {
       results,
       coin: coinId,
@@ -1027,11 +1031,11 @@ class SignalEngine {
       direction: finalDirection,
       source: 'TECHNICAL',
       entry,
-      stop: finalDirection === 'LONG' ? entry - 2.5 * atr : entry + 2.5 * atr,
-      target: finalDirection === 'LONG' ? entry + 5 * atr : entry - 5 * atr,
+      stop: finalDirection === 'LONG' ? entry - stopDist : entry + stopDist,
+      target: finalDirection === 'LONG' ? entry + targetDist : entry - targetDist,
       atr, rsi, price: lastClose,
       winProb,
-      avgWinR: 2.5, avgLossR: 1.0,
+      avgWinR: targetRR, avgLossR: 1.0,
       qualityScore: quality.total,
       qualityBreakdown: quality.breakdown,
       timestamp: Date.now()
