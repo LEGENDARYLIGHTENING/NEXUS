@@ -155,6 +155,9 @@ const reSrc = fs.readFileSync(path.join(ROOT, 'risk-engine.js'), 'utf8');
 if (/signalMono\s*=\s*\(rsi\s*<\s*45\)/.test(reSrc)) {
   fail('risk-engine.js', 'MONO entry lacks lower RSI > 35 / < 65 bound against TREND_SHIELD');
 }
+if (!serverSrc.includes('lastWsMessageAt')) {
+  fail('server.js', 'Missing stale WebSocket watchdog (lastWsMessageAt)');
+}
 
 const htmlSrc = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8');
 if (/\bRNDR\b/.test(htmlSrc)) fail('public/index.html', 'Found stale RNDR ticker in UI');

@@ -107,9 +107,12 @@ let botRunning = false;
 let botInterval = null;
 let wsConnection = null;
 let wsReconnectTimer = null;
+let wsPingTimer = null;
 let wsEndpointIndex = 0;
 let wsFailures = 0;
 let wsConnected = false;
+let wsConnectedAt = 0;
+let lastWsMessageAt = 0;
 let restPollTimer = null;
 let logs = [];
 let lastOverlayPoll = 0;
@@ -196,16 +199,20 @@ async function initCandleCache() {
 }
 
 /**
- * REST fallback polling when WebSocket is unavailable (e.g. HTTP 451 geo-blocks)
+ * REST fallback polling when WebSocket is unavailable or stale
  */
 async function pollRestCandles() {
   for (const coin of COINS) {
-    const latest = await fetchKlines(coin.symbol, '1h', 3);
+    const existing = candleCache[coin.id];
+    const lastTs = existing && existing.length ? existing[existing.length - 1][0] : 0;
+    const staleGap = !lastTs || (Date.now() - lastTs) > 2 * 3600 * 1000 || existing.length < 50;
+    const latest = await fetchKlines(coin.symbol, '1h', staleGap ? 100 : 3);
     if (!latest || !latest.length) continue;
     const newest = latest[latest.length - 1];
     livePrices[coin.id] = newest[4];
-    if (!candleCache[coin.id]) {
+    if (!candleCache[coin.id] || staleGap) {
       candleCache[coin.id] = latest;
+      db.saveCandles(coin.id, candleCache[coin.id]);
       continue;
     }
     for (const c of latest) {
@@ -232,25 +239,59 @@ function ensureRestFallback(enable) {
   }
 }
 
+function cleanupWS() {
+  if (wsPingTimer) {
+    clearInterval(wsPingTimer);
+    wsPingTimer = null;
+  }
+  if (wsConnection) {
+    try { wsConnection.removeAllListeners(); } catch (_) {}
+    try { wsConnection.terminate(); } catch (_) {}
+    wsConnection = null;
+  }
+  wsConnected = false;
+}
+
 /**
- * Connect to Binance WebSocket for real-time price updates (with mirror + REST fallback)
+ * Connect to Binance WebSocket for real-time price updates (with mirror, heartbeat, 23h recycle, & REST fallback)
  */
 function connectBinanceWS() {
+  cleanupWS();
   const streams = COINS.map(c => `${c.symbol.toLowerCase()}@kline_1h`).join('/');
   const baseWs = BINANCE_WS_ENDPOINTS[wsEndpointIndex % BINANCE_WS_ENDPOINTS.length];
   const wsUrl = `${baseWs}?streams=${streams}`;
 
   try {
-    wsConnection = new WebSocket(wsUrl);
+    const sock = new WebSocket(wsUrl);
+    wsConnection = sock;
 
-    wsConnection.on('open', () => {
+    sock.on('open', () => {
+      if (wsConnection !== sock) return;
       wsConnected = true;
+      wsConnectedAt = Date.now();
+      lastWsMessageAt = Date.now();
       wsFailures = 0;
       ensureRestFallback(false);
       addLog(`Connected to Binance WebSocket (${baseWs})`, 'success');
+
+      wsPingTimer = setInterval(() => {
+        if (wsConnection === sock && sock.readyState === WebSocket.OPEN) {
+          try { sock.ping(); } catch (_) {}
+        }
+      }, 30 * 1000);
     });
 
-    wsConnection.on('message', (data) => {
+    sock.on('ping', () => {
+      if (wsConnection === sock) lastWsMessageAt = Date.now();
+    });
+
+    sock.on('pong', () => {
+      if (wsConnection === sock) lastWsMessageAt = Date.now();
+    });
+
+    sock.on('message', (data) => {
+      if (wsConnection !== sock) return;
+      lastWsMessageAt = Date.now();
       try {
         const raw = JSON.parse(data);
         // Combined-stream payload wraps the event as { stream, data }
@@ -268,31 +309,32 @@ function connectBinanceWS() {
             candleCache[coin.id] = [];
           }
           const lastCandle = candleCache[coin.id][candleCache[coin.id].length - 1];
-            if (lastCandle && lastCandle[0] === k.t) {
-              // Update current candle
-              lastCandle[2] = Math.max(lastCandle[2], parseFloat(k.h));
-              lastCandle[3] = Math.min(lastCandle[3], parseFloat(k.l));
-              lastCandle[4] = price;
-              lastCandle[5] = parseFloat(k.v);
-            } else {
-              // New candle started
-              const candle = [k.t, parseFloat(k.o), parseFloat(k.h), parseFloat(k.l), price, parseFloat(k.v)];
-              candleCache[coin.id].push(candle);
-              if (candleCache[coin.id].length > 150) candleCache[coin.id].shift();
-            }
-            
-            // Save to DB only when closed
-            if (k.x) {
-              db.saveCandles(coin.id, candleCache[coin.id]);
-            }
+          if (lastCandle && lastCandle[0] === k.t) {
+            // Update current candle
+            lastCandle[2] = Math.max(lastCandle[2], parseFloat(k.h));
+            lastCandle[3] = Math.min(lastCandle[3], parseFloat(k.l));
+            lastCandle[4] = price;
+            lastCandle[5] = parseFloat(k.v);
+          } else {
+            // New candle started
+            const candle = [k.t, parseFloat(k.o), parseFloat(k.h), parseFloat(k.l), price, parseFloat(k.v)];
+            candleCache[coin.id].push(candle);
+            if (candleCache[coin.id].length > 150) candleCache[coin.id].shift();
+          }
+
+          // Save to DB only when closed
+          if (k.x) {
+            db.saveCandles(coin.id, candleCache[coin.id]);
+          }
         }
       } catch (err) {
         // Ignore parse errors
       }
     });
 
-    wsConnection.on('close', () => {
-      wsConnected = false;
+    sock.on('close', () => {
+      if (wsConnection !== sock) return;
+      cleanupWS();
       wsFailures++;
       wsEndpointIndex = (wsEndpointIndex + 1) % BINANCE_WS_ENDPOINTS.length;
       ensureRestFallback(true);
@@ -308,13 +350,14 @@ function connectBinanceWS() {
       }
     });
 
-    wsConnection.on('error', (err) => {
+    sock.on('error', (err) => {
+      if (wsConnection !== sock) return;
       if (wsFailures <= 3 || wsFailures % 10 === 0) {
         addLog(`Binance WS error (${baseWs}): ${err.message}`, 'error');
       }
     });
   } catch (err) {
-    wsConnected = false;
+    cleanupWS();
     wsFailures++;
     wsEndpointIndex = (wsEndpointIndex + 1) % BINANCE_WS_ENDPOINTS.length;
     ensureRestFallback(true);
@@ -344,15 +387,36 @@ function botTick() {
 function _botTickInner() {
   if (!botRunning) return;
 
+  // Watchdog: detect silent/frozen WebSocket (e.g. half-open TCP or 24h Binance limit) and proactively recycle at 23h
+  const nowWs = Date.now();
+  const wsStale = wsConnected && lastWsMessageAt > 0 && (nowWs - lastWsMessageAt) > 2 * 60 * 1000;
+  const wsExpired = wsConnected && wsConnectedAt > 0 && (nowWs - wsConnectedAt) >= 23 * 60 * 60 * 1000;
+  if (wsStale || wsExpired) {
+    addLog(
+      wsStale
+        ? 'Binance WS stale (>2m without ticks) — forcing reconnect + REST sync'
+        : 'Binance WS 23h proactive recycle — reconnecting cleanly',
+      'warn'
+    );
+    wsEndpointIndex = (wsEndpointIndex + (wsStale ? 1 : 0)) % BINANCE_WS_ENDPOINTS.length;
+    ensureRestFallback(true);
+    pollRestCandles().catch(() => {});
+    connectBinanceWS();
+  }
+
   // Poll Binance Futures for OI/Funding every 5 minutes
   if (Date.now() - lastOverlayPoll >= 5 * 60 * 1000) {
     lastOverlayPoll = Date.now();
     regimeOverlay.pollBinance(COINS).catch(err => console.error(err));
   }
 
-  // Backfill any coin missing historical candles (e.g. if boot REST fetch failed transiently)
+  // Backfill any coin missing historical candles or lagging >2h behind
   if (Date.now() - lastKlineRetry >= 2 * 60 * 1000) {
-    const missing = COINS.filter(c => !candleCache[c.id] || candleCache[c.id].length < 50);
+    const missing = COINS.filter(c => {
+      const arr = candleCache[c.id];
+      if (!arr || arr.length < 50) return true;
+      return (Date.now() - arr[arr.length - 1][0]) > 2 * 3600 * 1000;
+    });
     if (missing.length > 0) {
       lastKlineRetry = Date.now();
       (async () => {
@@ -630,6 +694,8 @@ app.get('/api/dashboard', (req, res) => {
     portRiskMax: riskEngine.portRiskMax,
     maxDrawdown: riskEngine.maxDrawdown,
     botRunning,
+    wsConnected,
+    lastWsMessageAt,
     livePrices,
     logs: logs.slice(0, 50),
     coins: COINS.map(c => ({
@@ -945,6 +1011,7 @@ function shutdown(signal) {
   botRunning = false;
   if (botInterval) clearInterval(botInterval);
   if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
+  cleanupWS();
   ensureRestFallback(false);
   db.setState('risk_engine', riskEngine.exportState());
   db.setState('ai_engine', aiEngine.exportState());
